@@ -39,14 +39,14 @@
 
 ## 📋 Changelog
 
-**Current Version: `v1.0.4`** — View full release notes in [CHANGELOG.md](CHANGELOG.md).
+**Current Version: `v1.0.5`** — View full release notes in [CHANGELOG.md](CHANGELOG.md).
 
-`v1.0.4` adds **Card-Aware Media Tag Protection** (preserving custom card tags like `<pimg="...">`), **Lore Panel Overhaul & Isolated Translation** (full embedded character-book import defaulting to media-only activation, per-entry toggles, true depth injection, and display-only Chinese/English translation), and **Stage HUD Affection & Portrait Fixes** (healing annotated affection values, filtering noisy multi-character assets, and syncing custom inline tags to the stage).
+`v1.0.5` refreshes the **Application Icon & Brand Logo** (replacing the Tauri desktop icon and README banner with a minimalist `#ece5d8`-on-`#0a0908` calligraphic `PCC` design).
 
 <details>
-<summary>Previous release summary (<code>v1.0.3</code>)</summary>
+<summary>Previous release summary (<code>v1.0.4</code>)</summary>
 
-`v1.0.3` adds **Group Chat Voice Input** (direct voice messages with tap-to-pick or automatic speaker routing, plus transcribe-to-draft editing and native audio/transcript fallback) and fixes **Voice Call Interruption** during AI speech playback (restoring Silero VAD barge-in, non-streaming playback interruption, and adding a manual **Interrupt** button).
+`v1.0.4` adds **Card-Aware Media Tag Protection** (preserving custom card tags like `<pimg="...">`), **Lore Panel Overhaul & Isolated Translation** (full embedded character-book import defaulting to media-only activation, per-entry toggles, true depth injection, and display-only Chinese/English translation), and **Stage HUD Affection & Portrait Fixes** (healing annotated affection values, filtering noisy multi-character assets, and syncing custom inline tags to the stage).
 
 </details>
 
