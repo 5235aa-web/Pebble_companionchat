@@ -1,92 +1,14 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 200" width="640" height="200" role="img" aria-label="P.C.C — Pebble Companion Chat">
-  <defs>
-    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#14110f" />
-      <stop offset="55%" stop-color="#0d0b0a" />
-      <stop offset="100%" stop-color="#090807" />
-    </linearGradient>
-    <radialGradient id="amberGlow" cx="24%" cy="50%" r="48%">
-      <stop offset="0%" stop-color="#e0a35e" stop-opacity="0.22" />
-      <stop offset="55%" stop-color="#a87754" stop-opacity="0.06" />
-      <stop offset="100%" stop-color="#0a0908" stop-opacity="0" />
-    </radialGradient>
-    <linearGradient id="amberStroke" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#f2c48d" />
-      <stop offset="50%" stop-color="#e0a35e" />
-      <stop offset="100%" stop-color="#c2563c" />
-    </linearGradient>
-    <linearGradient id="pebbleFill" x1="0.15" y1="0.1" x2="0.85" y2="0.95">
-      <stop offset="0%" stop-color="#2a231d" />
-      <stop offset="100%" stop-color="#13100d" />
-    </linearGradient>
-    <linearGradient id="lineFade" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#e0a35e" stop-opacity="0.7" />
-      <stop offset="65%" stop-color="#ece5d8" stop-opacity="0.22" />
-      <stop offset="100%" stop-color="#ece5d8" stop-opacity="0" />
-    </linearGradient>
-  </defs>
-
-  <!-- Outer card surface (readable on both light and dark themes) -->
-  <rect x="2" y="2" width="636" height="196" rx="20" fill="url(#bgGrad)" stroke="#2c241d" stroke-width="1.5" />
-  <rect x="10" y="10" width="620" height="180" rx="14" fill="none" stroke="#ece5d8" stroke-opacity="0.06" stroke-width="1" />
-  <rect x="2" y="2" width="636" height="196" rx="20" fill="url(#amberGlow)" />
-
-  <!-- Subtle corner registration marks -->
-  <path d="M24 32 V24 H32 M616 32 V24 H608 M24 168 V176 H32 M616 168 V176 H608" fill="none" stroke="#e0a35e" stroke-opacity="0.28" stroke-width="1" stroke-linecap="round" />
-
-  <!-- Left emblem: concentric splash rings + pebble crest + dialogue spark -->
-  <g transform="translate(116, 100)">
-    <!-- Outer orbital rings -->
-    <circle r="66" fill="none" stroke="#ece5d8" stroke-opacity="0.18" stroke-width="0.9" stroke-dasharray="310 26 70 18" transform="rotate(-24)" />
-    <circle r="54" fill="none" stroke="url(#amberStroke)" stroke-opacity="0.48" stroke-width="1" stroke-dasharray="220 18 42 16" transform="rotate(32)" />
-    <circle r="42" fill="none" stroke="#ece5d8" stroke-opacity="0.10" stroke-width="0.75" />
-
-    <!-- Pebble organic stone silhouette -->
-    <path
-      d="M-24 -8 C-26 -24, -6 -32, 12 -27 C28 -22, 32 -4, 25 13 C18 28, -5 31, -19 22 C-28 16, -23 3, -24 -8 Z"
-      fill="url(#pebbleFill)"
-      stroke="url(#amberStroke)"
-      stroke-width="1.4"
-    />
-    <!-- Inner subtle facet & voice/dialogue wave inside the pebble -->
-    <path
-      d="M-13 2 C-8 -5, -4 -5, 0 2 C4 9, 8 9, 13 2"
-      fill="none"
-      stroke="#ece5d8"
-      stroke-opacity="0.82"
-      stroke-width="1.6"
-      stroke-linecap="round"
-    />
-    <circle cx="-13" cy="2" r="1.8" fill="#e0a35e" />
-    <circle cx="13" cy="2" r="1.8" fill="#e0a35e" />
-    <!-- Orbiting amber node -->
-    <circle cx="47" cy="-27" r="3" fill="#e0a35e" />
-    <circle cx="47" cy="-27" r="6" fill="#e0a35e" fill-opacity="0.2" />
-  </g>
-
-  <!-- Right wordmark: P.C.C -->
-  <g transform="translate(216, 0)">
-    <text
-      x="0"
-      y="108"
-      fill="#ece5d8"
-      font-family="Georgia, 'Times New Roman', serif"
-      font-size="68"
-      font-weight="400"
-      letter-spacing="6"
-    >P<tspan fill="#e0a35e">.</tspan>C<tspan fill="#e0a35e">.</tspan>C</text>
-
-    <!-- Editorial divider rule -->
-    <rect x="2" y="124" width="336" height="1" fill="url(#lineFade)" />
-
-    <!-- Subtitle -->
-    <text
-      x="2"
-      y="148"
-      fill="#a89e90"
-      font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Consolas, monospace"
-      font-size="11.5"
-      letter-spacing="3.2"
-    >PEBBLE COMPANION CHAT  ·  DIALOGUE</text>
-  </g>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 200" width="640" height="200" role="img" aria-label="PCC — Pebble Companion Chat">
+  <rect x="0.5" y="0.5" width="639" height="199" rx="20" fill="#0a0908" stroke="#ece5d8" stroke-opacity="0.10" stroke-width="1" />
+  <path d="M 192.91 84.03 C 192.87 83.91, 192.84 83.79, 192.80 83.67 C 191.64 83.01, 190.48 82.34, 189.32 81.67 C 187.33 79.73, 186.90 76.16, 187.62 73.60 C 189.52 66.78, 193.33 61.41, 198.31 56.44 C 210.12 44.65, 227.42 35.89, 244.28 35.15 C 250.40 34.88, 256.64 34.72, 262.09 37.94 C 268.64 41.81, 269.66 49.57, 268.24 56.44 C 265.80 68.14, 257.85 78.69, 247.64 84.76 C 244.71 86.50, 241.58 87.83, 238.22 88.51 C 230.33 90.13, 234.14 87.91, 231.24 89.75 C 231.18 89.97, 231.12 90.20, 231.06 90.42 C 232.39 92.40, 233.97 92.15, 236.54 91.90 C 242.89 91.28, 249.37 89.36, 255.04 86.45 C 257.51 85.00, 259.98 83.55, 262.44 82.10 C 264.51 80.39, 266.58 78.67, 268.65 76.96 C 270.55 74.72, 272.45 72.48, 274.35 70.23 C 279.93 62.69, 284.27 48.45, 276.57 40.69 C 275.23 39.50, 273.88 38.31, 272.54 37.12 C 264.35 31.76, 254.42 32.41, 245.11 32.22 C 237.63 32.07, 229.10 34.44, 222.07 36.78 C 207.84 41.51, 193.56 49.03, 184.27 61.15 C 181.23 65.13, 178.57 70.84, 179.23 75.95 C 180.05 82.35, 186.85 86.67, 192.91 84.03 Z M 335.78 61.85 C 335.76 61.73, 335.73 61.61, 335.70 61.49 C 339.00 57.15, 342.35 52.31, 342.93 46.68 C 342.94 44.67, 342.95 42.65, 342.97 40.63 C 342.48 35.14, 335.71 34.85, 331.75 35.87 C 329.22 36.52, 326.57 37.59, 324.35 38.91 C 307.25 49.04, 297.38 66.96, 289.30 84.36 C 304.34 66.98, 319.38 49.60, 334.42 32.22 C 341.19 32.03, 348.28 32.49, 351.26 39.67 C 354.03 46.34, 349.53 53.42, 344.53 57.53 C 342.72 59.02, 338.41 62.21, 335.78 61.85 Z M 343.52 98.55 C 343.02 104.34, 342.21 107.72, 343.41 113.30 C 344.07 115.20, 344.73 117.11, 345.39 119.02 C 354.52 137.19, 378.84 128.19, 391.29 119.51 C 394.43 117.01, 397.57 114.51, 400.71 112.02 C 407.44 105.92, 414.17 99.82, 420.90 93.73 C 424.09 91.00, 431.92 85.25, 436.38 82.89 C 443.29 79.22, 455.08 72.82, 463.00 77.97 C 463.28 78.76, 463.57 79.54, 463.86 80.33 C 464.01 80.34, 464.15 80.36, 464.30 80.37 C 465.65 78.03, 466.34 77.71, 466.37 75.28 C 466.40 71.64, 462.60 69.32, 459.25 69.45 C 451.04 69.75, 444.31 72.91, 437.39 77.20 C 431.80 80.67, 426.11 85.28, 421.24 89.63 C 414.28 95.98, 407.33 102.34, 400.38 108.70 C 397.80 110.72, 395.22 112.74, 392.64 114.77 C 390.73 116.01, 388.83 117.25, 386.92 118.49 C 379.26 122.70, 367.50 127.10, 360.06 120.03 C 353.84 114.12, 355.12 103.51, 356.88 96.14 C 360.51 80.92, 368.30 66.50, 378.14 54.42 C 381.69 50.07, 387.18 44.55, 391.97 41.19 C 394.10 39.96, 396.23 38.73, 398.36 37.49 C 403.38 34.97, 413.49 33.24, 414.33 41.30 C 414.88 46.52, 413.24 51.97, 410.61 56.44 C 406.92 62.70, 407.31 59.04, 407.11 61.87 C 413.70 60.96, 419.86 55.05, 422.36 49.04 C 424.41 44.09, 423.32 38.09, 418.88 34.80 C 411.04 28.98, 398.67 32.96, 390.96 36.54 C 388.15 38.11, 385.35 39.67, 382.55 41.24 C 370.92 48.80, 361.09 59.60, 354.16 71.58 C 350.29 78.26, 348.97 86.26, 344.83 92.77 C 341.82 96.03, 338.82 99.28, 335.82 102.53 C 332.42 105.96, 327.15 110.64, 323.00 113.72 C 321.32 114.86, 319.64 116.01, 317.95 117.16 C 310.15 122.11, 298.18 127.18, 289.69 120.78 C 281.40 114.52, 284.19 100.70, 286.57 92.44 C 287.48 89.75, 288.39 87.06, 289.30 84.36 C 304.34 66.98, 319.38 49.60, 334.42 32.22 C 308.22 36.30, 287.57 59.01, 277.47 82.35 C 272.94 92.80, 268.94 106.54, 273.49 117.67 C 277.07 126.42, 286.08 130.17, 295.08 129.58 C 304.27 128.97, 313.38 124.64, 320.65 119.14 C 324.01 116.42, 327.37 113.70, 330.74 110.98 C 335.00 106.84, 339.26 102.69, 343.52 98.55 Z M 250.67 45.29 C 250.63 45.53, 250.59 45.77, 250.55 46.01 C 244.61 51.12, 241.80 56.41, 238.09 63.84 C 228.41 83.80, 218.74 103.76, 209.06 123.73 C 208.26 125.33, 205.20 126.68, 203.90 127.19 C 199.16 129.04, 199.19 128.82, 194.82 129.40 C 194.66 129.19, 194.50 128.98, 194.34 128.77 C 199.47 109.43, 211.86 92.79, 220.92 74.94 C 222.55 71.71, 228.80 56.91, 234.52 51.53 C 238.64 47.66, 245.02 45.02, 250.67 45.29 Z" fill="#ece5d8" fill-rule="evenodd" />
+  <text
+    x="320"
+    y="165"
+    text-anchor="middle"
+    fill="#968d80"
+    font-family="Georgia, 'Times New Roman', serif"
+    font-size="10.5"
+    font-weight="400"
+    letter-spacing="5.5"
+  >PEBBLE COMPANION CHAT</text>
 </svg>
