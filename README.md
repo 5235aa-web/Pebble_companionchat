@@ -39,14 +39,14 @@
 
 ## 📋 Changelog
 
-**Current Version: `v1.0.5`** — View full release notes in [CHANGELOG.md](CHANGELOG.md).
+**Current Version: `v1.0.6`** — View full release notes in [CHANGELOG.md](CHANGELOG.md).
 
-`v1.0.5` refreshes the **Application Icon & Brand Logo** (replacing the Tauri desktop icon and README banner with a minimalist `#ece5d8`-on-`#0a0908` calligraphic `PCC` design).
+`v1.0.6` upgrades **Video Attachment Frame Extraction & Storyboard Vision** (hardened FFmpeg duration probing, fast concurrent keyframe seeking, timeout/incomplete-frame recovery, timestamped `2×2`/`3×3`/`4×4` storyboard grid packing, 10-minute chunked STT, and automatic compact-grid retry on image/payload limits without blacklisting vision models) and adds **Reference-Safe Attachment Cleanup** (automatically removing orphaned attachment, poster, and frame files when clearing or deleting messages, branches, companions, or group rooms).
 
 <details>
-<summary>Previous release summary (<code>v1.0.4</code>)</summary>
+<summary>Previous release summary (<code>v1.0.5</code>)</summary>
 
-`v1.0.4` adds **Card-Aware Media Tag Protection** (preserving custom card tags like `<pimg="...">`), **Lore Panel Overhaul & Isolated Translation** (full embedded character-book import defaulting to media-only activation, per-entry toggles, true depth injection, and display-only Chinese/English translation), and **Stage HUD Affection & Portrait Fixes** (healing annotated affection values, filtering noisy multi-character assets, and syncing custom inline tags to the stage).
+`v1.0.5` refreshes the **Application Icon & Brand Logo** (replacing the Tauri desktop icon and README banner with a minimalist `#ece5d8`-on-`#0a0908` calligraphic `PCC` design).
 
 </details>
 
