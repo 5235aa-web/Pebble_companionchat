@@ -340,6 +340,7 @@ def get_environment_status(refresh: bool = False) -> Dict[str, Any]:
         missing.append("seethroughv0.0.1_marigold")
 
     req_file = _persistent_requirements_path(pkg_dir)
+
     return {
         "ready": len(missing) == 0,
         "pythonPath": str(py) if py else "",
@@ -450,6 +451,70 @@ def save_puppet_rig(
         subjects_patch=subjects_patch,
         layer_patches=layer_patches,
     )
+
+
+def _can_run_v1_inproc() -> bool:
+    try:
+        import cv2  # noqa: F401
+        import numpy  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def extract_same_pose_v1_expressions(
+    companion_id: str,
+    source_dir: Path,
+    *,
+    base_name: str = "",
+    pose_id: str = "",
+    replace_existing: bool = False,
+) -> Dict[str, Any]:
+    """Incrementally extract crisp 1:1 V1 same-pose expression overlays without wiping outfits or existing presets."""
+    root = companion_puppet_dir(companion_id)
+    assert_safe_data_path(root)
+    idx = pose_manager.list_poses(root)
+    active_pid = str(idx.get("activePoseId") or "default")
+    target_pid = pose_id.strip() or active_pid
+    pdir = pose_manager.pose_dir_for(root, target_pid)
+    if not (pdir / "puppet.json").is_file():
+        raise ValueError("当前姿态尚未生成模型，请先生成或一键构建模型后再进行同姿势表情差分")
+    comp_dir_name = _safe_companion_dir(companion_id)
+    rel_prefix = pose_manager.pose_rel_prefix_for(comp_dir_name, target_pid)
+
+    if _can_run_v1_inproc():
+        from . import expression_extractor
+
+        manifest = expression_extractor.extract_same_pose_expressions(
+            puppet_dir=pdir,
+            source_dir=source_dir,
+            base_name=base_name,
+            rel_prefix=rel_prefix,
+            replace_existing=replace_existing,
+        )
+    else:
+        py = _find_python()
+        if py is None:
+            raise RuntimeError("当前环境缺少 OpenCV / NumPy，请先在 Live2D 虚拟环境中安装依赖")
+        script = (
+            "import sys; from pathlib import Path; "
+            f"sys.path.insert(0, {str(_runtime_dir())!r}); "
+            "import expression_extractor as v1; "
+            f"v1.extract_same_pose_expressions(Path({str(pdir)!r}), Path({str(source_dir)!r}), "
+            f"base_name={base_name!r}, rel_prefix={rel_prefix!r}, replace_existing={bool(replace_existing)!r})"
+        )
+        proc = subprocess.run(
+            [str(py), "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=180,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError((proc.stderr or proc.stdout or "同姿势表情差分失败")[-500:])
+        manifest = load_puppet_manifest(companion_id, target_pid)
+
+    return {"puppet": manifest}
 
 
 def import_psd_puppet(

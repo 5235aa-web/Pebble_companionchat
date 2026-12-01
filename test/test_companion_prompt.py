@@ -176,5 +176,109 @@ class PromptTest(unittest.TestCase):
         self.assertNotIn('[Narration]', messages[-1]['content'])
 
 
+class ImageRejectionAndVideoOverloadTest(unittest.TestCase):
+    def test_overload_errors_do_not_trigger_unsupported_rejection(self):
+        from backend import attachment_parser as ap
+
+        for msg in (
+            'HTTP 413: Payload Too Large',
+            'HTTP 400: too many image_url blocks in message',
+            'HTTP 400: maximum number of images exceeded (max 10)',
+            'HTTP 400: prompt is too long: 210000 tokens > 131072 maximum context',
+        ):
+            chunk = {'type': 'error', 'message': msg}
+            self.assertTrue(ap.is_image_overload_rejection(chunk), msg)
+            self.assertFalse(ap.is_image_unsupported_rejection(chunk), msg)
+
+    def test_true_unsupported_errors_recognised(self):
+        from backend import attachment_parser as ap
+
+        for msg in (
+            'HTTP 400: this model does not support image input',
+            'HTTP 422: unknown variant `image_url`, expected `text`',
+            'HTTP 400: invalid content: expected a string',
+        ):
+            chunk = {'type': 'error', 'message': msg}
+            self.assertTrue(ap.is_image_unsupported_rejection(chunk), msg)
+            self.assertFalse(ap.is_image_overload_rejection(chunk), msg)
+
+    def test_video_overload_retries_with_compact_storyboard_without_blacklisting(self):
+        import asyncio
+        import io
+        from unittest import mock
+        from PIL import Image
+        from backend import attachment_parser as ap
+
+        tmp = Path(tempfile.mkdtemp(prefix='pebble_vid_retry_'))
+        orig_db = companion_db.DB_PATH
+        orig_wb = world_book_db.DB_PATH
+        companion_db.DB_PATH = tmp / 'companions.db'
+        world_book_db.DB_PATH = companion_db.DB_PATH
+        try:
+            companion_db.create_companion('vid_c1', {'name': 'Aria'})
+            frames = []
+            for i in range(60):
+                buf = io.BytesIO()
+                Image.new('RGB', (64, 36), (i * 4 % 255, 100, 180)).save(buf, 'JPEG')
+                url = ap.save_attachment_bytes('jpg', buf.getvalue(), prefix='vf_')
+                frames.append({'time': round(i * 1.5, 2), 'url': url})
+            att = {
+                'kind': 'video',
+                'name': 'clip.mp4',
+                'duration': 90.0,
+                'width': 640,
+                'height': 360,
+                'frames': frames,
+                'transcript': '',
+            }
+            self.addCleanup(ap.delete_video_assets, att)
+
+            calls = []
+
+            async def fake_stream(messages, **_kwargs):
+                user_msg = [m for m in messages if m.get('role') == 'user'][-1]
+                img_count = sum(
+                    1
+                    for p in (user_msg.get('content') if isinstance(user_msg.get('content'), list) else [])
+                    if isinstance(p, dict) and p.get('type') == 'image_url'
+                )
+                calls.append(img_count)
+                if len(calls) == 1:
+                    yield {'type': 'error', 'message': 'HTTP 400: too many image_url inputs (limit 5)'}
+                    return
+                yield {'type': 'content', 'content': '我看到完整视频了'}
+
+            ap.IMAGE_REJECTED.clear()
+            c = companion.Companion('vid_c1')
+            cfg = {
+                'provider_type': 'openai',
+                'api_key': 'k',
+                'base_url': 'https://api.example.com/v1',
+                'model': 'vision-test',
+            }
+
+            async def collect():
+                out = []
+                with (
+                    mock.patch.object(companion, 'call_llm_stream', side_effect=fake_stream),
+                    mock.patch.object(companion, 'schedule_extraction'),
+                ):
+                    async for ev in c.generate_response_stream('看看视频', llm_config=cfg, attachments=[att]):
+                        out.append(ev)
+                return out
+
+            events = asyncio.run(collect())
+            self.assertEqual(calls[0], 7)   # 60 frames in 3x3 => 7 sheets
+            self.assertEqual(calls[1], 4)   # compact retry => 4 sheets of 4x4
+            self.assertNotIn(('openai', 'vision-test'), ap.IMAGE_REJECTED)
+            done = [e for e in events if e.get('type') == 'done']
+            self.assertEqual(done[-1]['final_content'], '我看到完整视频了')
+        finally:
+            companion_db.DB_PATH = orig_db
+            world_book_db.DB_PATH = orig_wb
+            ap.IMAGE_REJECTED.clear()
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == '__main__':
     unittest.main()

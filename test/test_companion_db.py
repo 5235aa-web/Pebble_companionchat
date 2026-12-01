@@ -127,5 +127,87 @@ class MessageTest(DbCase):
         self.assertEqual(len(companion_db.get_compacted_messages('c1', 'main')), 1)
 
 
+class AttachmentCleanupTest(DbCase):
+    def setUp(self):
+        super().setUp()
+        companion_db.create_companion('c1', {'name': 'Aria'})
+
+    def _make_video_attachment(self):
+        from backend import attachment_parser as ap
+
+        video_url = ap.save_attachment_bytes('mp4', b'fake-video-bytes')
+        frame_urls = [
+            ap.save_attachment_bytes('jpg', b'frame-0', prefix='vf_'),
+            ap.save_attachment_bytes('jpg', b'frame-1', prefix='vf_'),
+        ]
+        att = {
+            'kind': 'video',
+            'name': 'demo.mp4',
+            'url': video_url,
+            'poster_url': frame_urls[0],
+            'frames': [
+                {'time': 0.2, 'url': frame_urls[0]},
+                {'time': 1.5, 'url': frame_urls[1]},
+            ],
+        }
+        self.addCleanup(ap.delete_image, video_url)
+        self.addCleanup(ap.delete_video_assets, att)
+        return att
+
+    def test_clear_branch_deletes_unreferenced_video_and_frames(self):
+        from backend import attachment_parser as ap
+
+        att = self._make_video_attachment()
+        companion_db.save_message(
+            'c1', 'main', 'user', '[视频附件: demo.mp4]', metadata={'attachments': [att]}
+        )
+        for u in ap.iter_attachment_urls(att):
+            self.assertIsNotNone(ap.resolve_image_path(u))
+
+        deleted = companion_db.clear_branch_messages('c1', 'main')
+        self.assertEqual(deleted, 1)
+        for u in ap.iter_attachment_urls(att):
+            self.assertIsNone(ap.resolve_image_path(u), f'orphan left on disk: {u}')
+
+    def test_clear_branch_keeps_files_still_referenced_in_other_branch(self):
+        from backend import attachment_parser as ap
+
+        att = self._make_video_attachment()
+        other = companion_db.create_branch('c1', 'side')
+        companion_db.save_message(
+            'c1', 'main', 'user', '[视频附件: demo.mp4]', metadata={'attachments': [att]}
+        )
+        companion_db.save_message(
+            'c1', other, 'user', '[视频附件: demo.mp4]', metadata={'attachments': [att]}
+        )
+
+        companion_db.clear_branch_messages('c1', 'main')
+        for u in ap.iter_attachment_urls(att):
+            self.assertIsNotNone(ap.resolve_image_path(u), 'shared attachment deleted prematurely')
+
+        companion_db.delete_branch('c1', other)
+        for u in ap.iter_attachment_urls(att):
+            self.assertIsNone(ap.resolve_image_path(u), f'orphan left after deleting branch: {u}')
+
+    def test_delete_message_and_delete_companion_purge_attachments(self):
+        from backend import attachment_parser as ap
+
+        att1 = self._make_video_attachment()
+        mid = companion_db.save_message(
+            'c1', 'main', 'user', '[视频附件: demo.mp4]', metadata={'attachments': [att1]}
+        )
+        self.assertTrue(companion_db.delete_message('c1', 'main', mid))
+        for u in ap.iter_attachment_urls(att1):
+            self.assertIsNone(ap.resolve_image_path(u))
+
+        att2 = self._make_video_attachment()
+        companion_db.save_message(
+            'c1', 'main', 'user', '[视频附件: demo.mp4]', metadata={'attachments': [att2]}
+        )
+        self.assertTrue(companion_db.delete_companion('c1'))
+        for u in ap.iter_attachment_urls(att2):
+            self.assertIsNone(ap.resolve_image_path(u))
+
+
 if __name__ == '__main__':
     unittest.main()

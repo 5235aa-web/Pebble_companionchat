@@ -42,9 +42,16 @@ from .memory_engine import build_memory_block, schedule_extraction, resolve_user
 from .placeholders import substitute
 from .global_prompts import load_global_prompts
 from .attachment_parser import (
+    DEFAULT_MAX_VIDEO_IMAGE_PARTS,
+    IMAGE_REJECTED as _IMAGE_REJECTED,
+    build_video_vision_parts,
     format_documents_for_prompt,
     format_video_for_prompt,
+    has_image_parts as _has_image_parts,
+    is_image_overload_rejection as _is_image_overload_rejection,
+    is_image_unsupported_rejection as _is_image_rejection,
     resolve_image_path,
+    strip_image_parts as _strip_image_parts,
 )
 from .token_engine import clear_recorded_usage, count_text as count_text_tokens
 from .script_db import (
@@ -66,19 +73,6 @@ from .script_mode import ScriptStreamFilter, merge_hud, SCRIPT_DIRECTION_NOTE
 
 logger = logging.getLogger("companion")
 
-_IMAGE_REJECTED: set = set()
-
-_IMAGE_REJECTION_HINTS = (
-    "image_url",
-    "image input",
-    "does not support image",
-    "vision is not",
-    "multimodal",
-    "expected a string",
-    "content must be a string",
-    "invalid content type",
-)
-
 
 def _strip_audio_parts(messages: List[Dict]) -> List[Dict]:
     """Drop input_audio parts, keeping the transcript beside them."""
@@ -94,49 +88,12 @@ def _strip_audio_parts(messages: List[Dict]) -> List[Dict]:
     return out
 
 
-def _has_image_parts(messages: List[Dict]) -> bool:
+def _clone_messages_for_media(messages: List[Dict]) -> List[Dict]:
+    cloned: List[Dict] = []
     for m in messages:
         content = m.get("content")
-        if isinstance(content, list) and any(
-            isinstance(p, dict) and p.get("type") == "image_url" for p in content
-        ):
-            return True
-    return False
-
-
-def _is_image_rejection(chunk: Optional[Dict]) -> bool:
-    """True when the provider refused the request because of image_url parts."""
-    if not isinstance(chunk, dict) or chunk.get("type") != "error":
-        return False
-    text = str(chunk.get("message") or "").lower()
-    if not text:
-        return False
-    if any(hint in text for hint in _IMAGE_REJECTION_HINTS):
-        return True
-    return "image" in text and any(
-        w in text for w in ("unknown variant", "unsupported", "invalid", "not support")
-    )
-
-
-def _strip_image_parts(messages: List[Dict]) -> List[Dict]:
-    """Drop image_url parts, flattening pure-text parts back to a string."""
-    out: List[Dict] = []
-    for m in messages:
-        content = m.get("content")
-        if isinstance(content, list):
-            kept = [
-                p for p in content
-                if not (isinstance(p, dict) and p.get("type") == "image_url")
-            ]
-            if all(isinstance(p, dict) and p.get("type") == "text" for p in kept):
-                text = "\n\n".join(str(p.get("text") or "") for p in kept if p.get("text")).strip()
-                m = {**m, "content": text or "[附件]"}
-            elif kept:
-                m = {**m, "content": kept}
-            else:
-                m = {**m, "content": "[图片附件]"}
-        out.append(m)
-    return out
+        cloned.append({**m, "content": list(content) if isinstance(content, list) else content})
+    return cloned
 
 
 def _is_local_base_url(url: Optional[str]) -> bool:
@@ -1085,13 +1042,14 @@ class Companion:
         self,
         messages: List[Dict],
         attachments: Optional[List[Dict]],
+        *,
+        max_image_parts: int = DEFAULT_MAX_VIDEO_IMAGE_PARTS,
+        compact: bool = False,
     ) -> List[Dict]:
         """
-        Attach video summary/transcript text and sampled keyframe image_url parts
-        to the last user message for the live request only.
+        Attach video summary/transcript text and timestamped storyboard/frame
+        `image_url` parts to the last user message for the live request only.
         """
-        import base64
-
         videos = [a for a in (attachments or []) if isinstance(a, dict) and a.get("kind") == "video"]
         if not videos:
             return messages
@@ -1104,7 +1062,18 @@ class Companion:
         if target < 0:
             return messages
 
-        video_text = "\n\n".join(format_video_for_prompt(v) for v in videos)
+        per_video_budget = max(1, int(max_image_parts) // len(videos))
+        video_texts: List[str] = []
+        image_parts: List[Dict] = []
+        for v in videos:
+            v_text, v_parts = build_video_vision_parts(
+                v, max_image_parts=per_video_budget, compact=compact
+            )
+            if v_text:
+                video_texts.append(v_text)
+            image_parts.extend(v_parts)
+
+        video_text = "\n\n".join(video_texts)
         existing = messages[target].get("content")
         if isinstance(existing, list):
             parts = list(existing)
@@ -1114,27 +1083,8 @@ class Companion:
             combined = f"{existing}\n\n{video_text}" if existing else video_text
             parts = [{"type": "text", "text": combined}]
 
-        frame_count = 0
-        for v in videos:
-            for frame in v.get("frames") or []:
-                if not isinstance(frame, dict) or not frame.get("url"):
-                    continue
-                path = resolve_image_path(str(frame["url"]))
-                if not path:
-                    continue
-                try:
-                    encoded = base64.b64encode(path.read_bytes()).decode("ascii")
-                except OSError as e:
-                    logger.warning("Failed to read video frame %s: %s", path, e)
-                    continue
-                mime = "image/webp" if path.suffix.lower() == ".webp" else "image/jpeg"
-                parts.append({
-                    "type": "image_url",
-                    "image_url": {"url": f"data:{mime};base64,{encoded}"},
-                })
-                frame_count += 1
-
-        if frame_count == 0 and not isinstance(existing, list):
+        parts.extend(image_parts)
+        if not image_parts and not isinstance(existing, list):
             messages[target]["content"] = parts[0]["text"]
         else:
             messages[target]["content"] = parts
@@ -1245,11 +1195,13 @@ class Companion:
         if attachments:
             messages = self._inject_documents_into_messages(messages, attachments)
 
-        # 3.6 图片与视频附件以 OpenAI 兼容 parts 注入当前轮用户消息
+        # 3.6 图片附件注入；视频附件延后到音频与模型配置解析后注入，便于超限时自适应压缩重排
         if attachments:
             messages = self._inject_images_into_messages(messages, attachments)
-            messages = self._inject_videos_into_messages(messages, attachments)
             logger.info(f"Attachments folded into the user message: {len(attachments)}")
+        has_videos = any(
+            isinstance(a, dict) and a.get("kind") == "video" for a in (attachments or [])
+        )
         
         # 4. 获取LLM配置
         llm_config = self._resolve_llm_config_full(llm_config)
@@ -1270,6 +1222,16 @@ class Companion:
         messages, text_messages, audio_sent, audio_key = _prepare_audio_messages(
             messages, llm_config, audio_file_path
         )
+        pre_video_messages = _clone_messages_for_media(messages)
+        pre_video_text_messages = _clone_messages_for_media(text_messages)
+
+        if has_videos:
+            messages = self._inject_videos_into_messages(
+                messages,
+                attachments,
+                max_image_parts=DEFAULT_MAX_VIDEO_IMAGE_PARTS,
+                compact=False,
+            )
 
         # 4.6 图片/视频帧能力探测与降级：若当前模型明确不支持 image_url，
         # 自动退回纯文本（保留视频时长与语音转录等文字信息）。
@@ -1300,11 +1262,42 @@ class Companion:
                 "%s/%s rejected input_audio, retrying with the transcript only", *audio_key
             )
             _AUDIO_REJECTED.add(audio_key)
-            messages = text_messages
+            pre_video_messages = _clone_messages_for_media(pre_video_text_messages)
+            messages = _clone_messages_for_media(pre_video_messages)
+            if has_videos:
+                messages = self._inject_videos_into_messages(
+                    messages,
+                    attachments,
+                    max_image_parts=DEFAULT_MAX_VIDEO_IMAGE_PARTS,
+                    compact=False,
+                )
             no_image_messages = _strip_image_parts(messages) if _has_image_parts(messages) else messages
+            if not image_sent and _has_image_parts(messages):
+                messages = no_image_messages
             started = time.perf_counter()
             stream = call_llm_stream(messages=messages, **call_kwargs)
             pending = await _first_or_none(stream)
+
+        if image_sent and has_videos and _is_image_overload_rejection(pending):
+            for compact_budget in (4, 2):
+                logger.info(
+                    "%s/%s hit image/context limit for video frames; retrying compact storyboard (%d sheets)",
+                    audio_key[0],
+                    audio_key[1],
+                    compact_budget,
+                )
+                retry_msgs = self._inject_videos_into_messages(
+                    _clone_messages_for_media(pre_video_messages),
+                    attachments,
+                    max_image_parts=compact_budget,
+                    compact=True,
+                )
+                started = time.perf_counter()
+                stream = call_llm_stream(messages=retry_msgs, **call_kwargs)
+                pending = await _first_or_none(stream)
+                if not _is_image_overload_rejection(pending):
+                    messages = retry_msgs
+                    break
 
         if image_sent and _is_image_rejection(pending):
             logger.info(

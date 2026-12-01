@@ -518,22 +518,94 @@ def get_all_companions() -> List[Dict]:
         conn.close()
 
 
+def _parse_attachments_blob(raw: Optional[str], *, from_metadata: bool) -> List[Dict]:
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return []
+    items = parsed.get("attachments") if (from_metadata and isinstance(parsed, dict)) else parsed
+    if not isinstance(items, list):
+        return []
+    return [a for a in items if isinstance(a, dict)]
+
+
+def _collect_companion_attachments(
+    conn: sqlite3.Connection,
+    where_clause: str,
+    params: tuple,
+) -> List[Dict]:
+    rows = conn.execute(
+        f"SELECT metadata FROM companion_messages WHERE {where_clause} AND metadata LIKE '%/uploads/attachments/%'",
+        params,
+    ).fetchall()
+    out: List[Dict] = []
+    for row in rows:
+        out.extend(_parse_attachments_blob(row["metadata"], from_metadata=True))
+    return out
+
+
+def _collect_all_referenced_attachment_urls(conn: sqlite3.Connection) -> set:
+    from .attachment_parser import iter_attachment_urls
+
+    urls: set = set()
+    for row in conn.execute(
+        "SELECT metadata FROM companion_messages WHERE metadata LIKE '%/uploads/attachments/%'"
+    ).fetchall():
+        for att in _parse_attachments_blob(row["metadata"], from_metadata=True):
+            urls.update(iter_attachment_urls(att))
+
+    has_group = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='group_messages'"
+    ).fetchone()
+    if has_group:
+        for row in conn.execute(
+            "SELECT attachments FROM group_messages WHERE attachments LIKE '%/uploads/attachments/%'"
+        ).fetchall():
+            for att in _parse_attachments_blob(row["attachments"], from_metadata=False):
+                urls.update(iter_attachment_urls(att))
+    return urls
+
+
+def purge_unreferenced_attachments(
+    conn: sqlite3.Connection,
+    candidate_attachments: List[Dict],
+) -> int:
+    """Delete disk files from `candidate_attachments` that are no longer referenced anywhere."""
+    if not candidate_attachments:
+        return 0
+    from .attachment_parser import delete_attachment_files
+
+    keep_urls = _collect_all_referenced_attachment_urls(conn)
+    return delete_attachment_files(candidate_attachments, keep_urls=keep_urls)
+
+
 def delete_companion(companion_id: str) -> bool:
     """删除AI伴侣及其所有聊天记录、分支与磁盘资产。"""
     conn = _get_conn()
     avatar_rel = ""
+    candidates: List[Dict] = []
+    keep_urls: set = set()
     try:
         row = conn.execute("SELECT avatar_path FROM companions WHERE id = ?", (companion_id,)).fetchone()
         if row:
             avatar_rel = str(row["avatar_path"] or "")
+        candidates = _collect_companion_attachments(conn, "companion_id = ?", (companion_id,))
         conn.execute("DELETE FROM companion_messages WHERE companion_id = ?", (companion_id,))
         conn.execute("DELETE FROM companion_branches WHERE companion_id = ?", (companion_id,))
         conn.execute("DELETE FROM companion_assets WHERE companion_id = ?", (companion_id,))
         cursor = conn.execute("DELETE FROM companions WHERE id = ?", (companion_id,))
         conn.commit()
         deleted = cursor.rowcount > 0
+        if deleted and candidates:
+            keep_urls = _collect_all_referenced_attachment_urls(conn)
     finally:
         conn.close()
+
+    if deleted and candidates:
+        from .attachment_parser import delete_attachment_files
+        delete_attachment_files(candidates, keep_urls=keep_urls)
 
     if deleted:
         # Clean up disk assets belonging to this companion without risking anything outside DATA_ROOT.
@@ -1103,15 +1175,26 @@ def reset_branch_variables(companion_id: str, branch_id: str = "main") -> Dict[s
 
 
 def delete_branch(companion_id: str, branch_id: str) -> bool:
-    """删除指定分支及其消息。"""
+    """删除指定分支及其消息，并清理不再被引用的附件磁盘文件。"""
     conn = _get_conn()
+    candidates: List[Dict] = []
+    keep_urls: set = set()
     try:
+        candidates = _collect_companion_attachments(
+            conn, "companion_id = ? AND branch_id = ?", (companion_id, branch_id)
+        )
         conn.execute("DELETE FROM companion_messages WHERE companion_id = ? AND branch_id = ?", (companion_id, branch_id))
         cursor = conn.execute("DELETE FROM companion_branches WHERE companion_id = ? AND branch_id = ?", (companion_id, branch_id))
         conn.commit()
-        return cursor.rowcount > 0
+        deleted = cursor.rowcount > 0
+        if candidates:
+            keep_urls = _collect_all_referenced_attachment_urls(conn)
     finally:
         conn.close()
+    if candidates:
+        from .attachment_parser import delete_attachment_files
+        delete_attachment_files(candidates, keep_urls=keep_urls)
+    return deleted
 
 
 # ==================== Message CRUD ====================
@@ -1281,17 +1364,28 @@ def get_message_count(companion_id: str, branch_id: str = "main") -> int:
 
 
 def delete_message(companion_id: str, branch_id: str, message_id: int) -> bool:
-    """删除指定消息。"""
+    """删除指定消息，并清理不再被引用的附件磁盘文件。"""
     conn = _get_conn()
+    candidates: List[Dict] = []
+    keep_urls: set = set()
     try:
+        candidates = _collect_companion_attachments(
+            conn, "companion_id = ? AND branch_id = ? AND id = ?", (companion_id, branch_id, message_id)
+        )
         cursor = conn.execute(
             "DELETE FROM companion_messages WHERE companion_id = ? AND branch_id = ? AND id = ?",
             (companion_id, branch_id, message_id)
         )
         conn.commit()
-        return cursor.rowcount > 0
+        deleted = cursor.rowcount > 0
+        if deleted and candidates:
+            keep_urls = _collect_all_referenced_attachment_urls(conn)
     finally:
         conn.close()
+    if deleted and candidates:
+        from .attachment_parser import delete_attachment_files
+        delete_attachment_files(candidates, keep_urls=keep_urls)
+    return deleted
 
 
 def delete_messages_after(companion_id: str, branch_id: str, message_id: int) -> int:
@@ -1301,16 +1395,27 @@ def delete_messages_after(companion_id: str, branch_id: str, message_id: int) ->
     看到互相矛盾的两段对话。
     """
     conn = _get_conn()
+    candidates: List[Dict] = []
+    keep_urls: set = set()
     try:
+        candidates = _collect_companion_attachments(
+            conn, "companion_id = ? AND branch_id = ? AND id > ?", (companion_id, branch_id, message_id)
+        )
         cursor = conn.execute(
             "DELETE FROM companion_messages "
             "WHERE companion_id = ? AND branch_id = ? AND id > ?",
             (companion_id, branch_id, message_id),
         )
         conn.commit()
-        return cursor.rowcount
+        deleted = cursor.rowcount
+        if deleted and candidates:
+            keep_urls = _collect_all_referenced_attachment_urls(conn)
     finally:
         conn.close()
+    if deleted and candidates:
+        from .attachment_parser import delete_attachment_files
+        delete_attachment_files(candidates, keep_urls=keep_urls)
+    return deleted
 
 
 def search_messages(companion_id: str, branch_id: str, query: str, limit: int = 20) -> List[Dict]:
@@ -1456,17 +1561,28 @@ def remove_attachment_reference(url: str) -> int:
 
 
 def clear_branch_messages(companion_id: str, branch_id: str) -> int:
-    """清空指定分支的所有消息，返回删除的消息数量。"""
+    """清空指定分支的所有消息，并清理不再被引用的附件磁盘文件。"""
     conn = _get_conn()
+    candidates: List[Dict] = []
+    keep_urls: set = set()
     try:
+        candidates = _collect_companion_attachments(
+            conn, "companion_id = ? AND branch_id = ?", (companion_id, branch_id)
+        )
         cursor = conn.execute(
             "DELETE FROM companion_messages WHERE companion_id = ? AND branch_id = ?",
             (companion_id, branch_id)
         )
         conn.commit()
-        return cursor.rowcount
+        deleted = cursor.rowcount
+        if candidates:
+            keep_urls = _collect_all_referenced_attachment_urls(conn)
     finally:
         conn.close()
+    if candidates:
+        from .attachment_parser import delete_attachment_files
+        delete_attachment_files(candidates, keep_urls=keep_urls)
+    return deleted
 
 
 def replace_branch_messages(companion_id: str, branch_id: str, messages: List[Dict]) -> bool:

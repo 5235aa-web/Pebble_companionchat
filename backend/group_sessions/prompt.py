@@ -24,7 +24,12 @@ import logging
 import re
 from typing import Any, Dict, List, Optional, Union
 
-from ..attachment_parser import format_video_for_prompt, resolve_image_path
+from ..attachment_parser import (
+    DEFAULT_MAX_VIDEO_IMAGE_PARTS,
+    build_video_vision_parts,
+    format_video_for_prompt,
+    resolve_image_path,
+)
 from ..card_translation import resolve_companion_fields
 from ..global_prompts import load_global_prompts
 from ..memory_engine import resolve_user_name
@@ -230,24 +235,23 @@ def build_system_prompt(
     return "\n\n".join(parts)
 
 
-def _image_parts(attachments: List[Dict]) -> List[Dict[str, Any]]:
-    """Convert stored image and video-keyframe attachments into OpenAI-compatible `image_url` parts."""
+def _image_parts(
+    attachments: List[Dict],
+    *,
+    video_max_image_parts: int = DEFAULT_MAX_VIDEO_IMAGE_PARTS,
+    video_compact: bool = False,
+) -> List[Dict[str, Any]]:
+    """Convert stored image and video attachments into OpenAI-compatible `image_url` parts."""
     parts: List[Dict[str, Any]] = []
+    videos = [a for a in attachments if isinstance(a, dict) and a.get("kind") == "video"]
+    per_video_budget = max(1, int(video_max_image_parts) // max(1, len(videos)))
     for item in attachments:
         if not isinstance(item, dict):
             continue
         kind = item.get("kind")
         if kind == "image":
-            urls = [(str(item.get("url") or ""), str(item.get("mime") or "image/png"))]
-        elif kind == "video":
-            urls = [
-                (str(f.get("url") or ""), "image/jpeg")
-                for f in (item.get("frames") or [])
-                if isinstance(f, dict) and f.get("url")
-            ]
-        else:
-            continue
-        for url, mime in urls:
+            url = str(item.get("url") or "")
+            mime = str(item.get("mime") or "image/png")
             path = resolve_image_path(url)
             if not path:
                 logger.warning("Group media attachment missing on disk: %s", url)
@@ -261,6 +265,11 @@ def _image_parts(attachments: List[Dict]) -> List[Dict[str, Any]]:
                 "type": "image_url",
                 "image_url": {"url": f"data:{mime};base64,{encoded}"},
             })
+        elif kind == "video":
+            _, v_parts = build_video_vision_parts(
+                item, max_image_parts=per_video_budget, compact=video_compact
+            )
+            parts.extend(v_parts)
     return parts
 
 
@@ -277,10 +286,33 @@ def _with_recent_images(
     text_line: str,
     attachments: List[Dict],
     include_images: bool = True,
+    video_max_image_parts: int = DEFAULT_MAX_VIDEO_IMAGE_PARTS,
+    video_compact: bool = False,
 ) -> Union[str, List[Dict[str, Any]]]:
-    video_notes = _video_text_notes(attachments)
+    image_parts: List[Dict[str, Any]] = []
+    video_notes_list: List[str] = []
+    videos = [a for a in attachments if isinstance(a, dict) and a.get("kind") == "video"]
+    per_video_budget = max(1, int(video_max_image_parts) // max(1, len(videos)))
+
+    for item in attachments:
+        if not isinstance(item, dict):
+            continue
+        kind = item.get("kind")
+        if kind == "image" and include_images:
+            image_parts.extend(_image_parts([item]))
+        elif kind == "video":
+            if include_images:
+                v_text, v_parts = build_video_vision_parts(
+                    item, max_image_parts=per_video_budget, compact=video_compact
+                )
+                if v_text:
+                    video_notes_list.append(v_text)
+                image_parts.extend(v_parts)
+            else:
+                video_notes_list.append(format_video_for_prompt(item))
+
+    video_notes = "\n\n".join(video_notes_list)
     combined_text = f"{text_line}\n\n{video_notes}".strip() if video_notes else text_line
-    image_parts = _image_parts(attachments) if include_images else []
     if not image_parts:
         return combined_text
     return [{"type": "text", "text": combined_text}, *image_parts]
@@ -294,6 +326,8 @@ def build_messages(
     memories: Optional[List[Dict]] = None,
     compaction: Optional[Dict] = None,
     include_images: bool = True,
+    video_max_image_parts: int = DEFAULT_MAX_VIDEO_IMAGE_PARTS,
+    video_compact: bool = False,
 ) -> List[Dict]:
     """Full message list for one speaker's turn.
 
@@ -385,6 +419,8 @@ def build_messages(
                     text_line,
                     msg.get("attachments") or [],
                     include_images=include_images,
+                    video_max_image_parts=video_max_image_parts,
+                    video_compact=video_compact,
                 )
                 if is_image_msg
                 else text_line

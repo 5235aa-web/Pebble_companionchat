@@ -544,6 +544,69 @@ class TestInochi2DUpgrade(unittest.TestCase):
         )
         self.assertEqual(res.returncode, 0, msg=res.stderr or res.stdout)
 
+    def test_incremental_v1_same_pose_expression_extraction(self):
+        import shutil
+        from PIL import Image
+
+        juanhui_dir = Path(ROOT) / "backend" / "Inochi2D" / "juanhui" / "0444half"
+        if not (juanhui_dir / "正常.png").is_file() or not (juanhui_dir / "害羞.png").is_file():
+            self.skipTest("sample juanhui images not present")
+
+        cid = "test_v1_inc_upgrade"
+        cdir = service.companion_puppet_dir(cid)
+        shutil.rmtree(cdir, ignore_errors=True)
+        try:
+            pdir = pose_manager.pose_dir_for(cdir, "default")
+            (pdir / "layers").mkdir(parents=True, exist_ok=True)
+            base_im = Image.open(juanhui_dir / "正常.png").convert("RGBA")
+            w, h = base_im.size
+            base_im.save(pdir / "layers" / "01_face.png")
+            base_im.save(pdir / "source.png")
+            (pdir / "puppet.json").write_text(json.dumps({
+                "version": 1,
+                "canvas": {"width": w, "height": h},
+                "contentBounds": {"x": 0, "y": 0, "width": w, "height": h},
+                "anchors": {
+                    "headPivot": [0.5, 0.35],
+                    "eyeL": [0.58, 0.22],
+                    "eyeR": [0.42, 0.22],
+                    "headTilt": 0.0,
+                    "mouthCenter": [0.5, 0.33],
+                    "mouthSize": [0.06, 0.03],
+                    "chestCenter": [0.5, 0.55],
+                },
+                "source": "source.png",
+                "outfits": [{"id": "default", "label": "默认服装", "labelEn": "Default"}],
+                "expressions": [
+                    {
+                        "id": "existing_expr",
+                        "label": "已有表情",
+                        "labelEn": "Existing",
+                        "emotionKey": "happy",
+                        "isBase": False,
+                        "layers": [{"id": "orig_layer"}],
+                    },
+                ],
+                "layers": [{
+                    "id": "layer_1_face", "tag": "face", "label": "脸部", "labelEn": "Face",
+                    "category": "face", "rig": "face", "x": 0, "y": 0, "width": w, "height": h,
+                    "nx": 0.0, "ny": 0.0, "nw": 1.0, "nh": 1.0, "zIndex": 1, "depth": 0.45,
+                    "parallaxX": 0.08, "parallaxY": 0.05, "physics": 0.0, "visible": True,
+                    "relPath": "uploads/inochi2d/test_v1_inc_upgrade/layers/01_face.png",
+                }],
+            }, ensure_ascii=False), encoding="utf-8")
+
+            with tempfile.TemporaryDirectory(prefix="inochi-v1-src-") as tmp:
+                src_p = Path(tmp)
+                shutil.copy2(juanhui_dir / "害羞.png", src_p / "害羞.png")
+                res = service.extract_same_pose_v1_expressions(cid, src_p)
+                ids = {e["id"] for e in res["puppet"]["expressions"]}
+                self.assertIn("existing_expr", ids)
+                self.assertIn("害羞", ids)
+                self.assertEqual(len(res["puppet"]["outfits"]), 1)
+        finally:
+            shutil.rmtree(cdir, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

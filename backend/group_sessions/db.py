@@ -18,7 +18,11 @@ import threading
 import time
 from typing import Dict, List, Optional
 
-from ..companion_db import _get_conn
+from ..companion_db import (
+    _get_conn,
+    _parse_attachments_blob,
+    purge_unreferenced_attachments,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -296,11 +300,29 @@ def update_session(session_id: int, **fields) -> Optional[Dict]:
         conn.close()
 
 
+def _collect_group_attachments(
+    conn: sqlite3.Connection,
+    where_clause: str,
+    params: tuple,
+) -> List[Dict]:
+    rows = conn.execute(
+        f"SELECT attachments FROM group_messages WHERE {where_clause} AND attachments LIKE '%/uploads/attachments/%'",
+        params,
+    ).fetchall()
+    out: List[Dict] = []
+    for row in rows:
+        out.extend(_parse_attachments_blob(row["attachments"], from_metadata=False))
+    return out
+
+
 def delete_session(session_id: int) -> None:
     conn = _conn()
     try:
+        candidates = _collect_group_attachments(conn, "session_id = ?", (session_id,))
+        conn.execute("DELETE FROM group_messages WHERE session_id = ?", (session_id,))
         conn.execute("DELETE FROM group_sessions WHERE id = ?", (session_id,))
         conn.commit()
+        purge_unreferenced_attachments(conn, candidates)
     finally:
         conn.close()
 
@@ -517,11 +539,15 @@ def message_count(session_id: int) -> int:
 def delete_messages_after(session_id: int, message_id: int) -> None:
     conn = _conn()
     try:
+        candidates = _collect_group_attachments(
+            conn, "session_id = ? AND id > ?", (session_id, message_id)
+        )
         conn.execute(
             "DELETE FROM group_messages WHERE session_id = ? AND id > ?",
             (session_id, message_id),
         )
         conn.commit()
+        purge_unreferenced_attachments(conn, candidates)
     finally:
         conn.close()
 
@@ -529,11 +555,15 @@ def delete_messages_after(session_id: int, message_id: int) -> None:
 def delete_message(session_id: int, message_id: int) -> None:
     conn = _conn()
     try:
+        candidates = _collect_group_attachments(
+            conn, "session_id = ? AND id = ?", (session_id, message_id)
+        )
         conn.execute(
             "DELETE FROM group_messages WHERE session_id = ? AND id = ?",
             (session_id, message_id),
         )
         conn.commit()
+        purge_unreferenced_attachments(conn, candidates)
     finally:
         conn.close()
 
@@ -556,16 +586,19 @@ def update_message_content(session_id: int, message_id: int, content: str) -> No
 
 
 def clear_messages(session_id: int) -> int:
-    """Empty a room's transcript.
+    """Empty a room's transcript and clean up unreferenced attachment files.
 
     Members, memory and summaries are kept: clearing is "start this
     conversation over", not "delete the room". Returns how many rows went.
     """
     conn = _conn()
     try:
+        candidates = _collect_group_attachments(conn, "session_id = ?", (session_id,))
         cur = conn.execute("DELETE FROM group_messages WHERE session_id = ?", (session_id,))
         conn.commit()
-        return int(cur.rowcount or 0)
+        deleted = int(cur.rowcount or 0)
+        purge_unreferenced_attachments(conn, candidates)
+        return deleted
     finally:
         conn.close()
 

@@ -21,7 +21,31 @@ _SEE_THROUGH_DIR = Path(__file__).resolve().parent / "see-through"
 if str(_SEE_THROUGH_DIR) not in sys.path:
     sys.path.insert(0, str(_SEE_THROUGH_DIR))
 
-from common.utils.cv import center_square_pad_resize  # type: ignore  # noqa: E402
+try:
+    from common.utils.cv import center_square_pad_resize  # type: ignore  # noqa: E402
+except Exception:
+    def center_square_pad_resize(
+        img: np.ndarray,
+        target_size: int,
+        pad_value: int = 0,
+        upscale_interpolation: int = cv2.INTER_LINEAR,
+        downscale_interpolation: int = cv2.INTER_AREA,
+    ) -> np.ndarray:
+        """Pure OpenCV/NumPy equivalent of See-through center_square_pad_resize (main-env safe)."""
+        h, w = img.shape[:2]
+        if h != w:
+            sz = max(h, w)
+            px1 = (sz - w) // 2
+            py1 = (sz - h) // 2
+            shape = (sz, sz) if img.ndim == 2 else (sz, sz, img.shape[-1])
+            padded = np.full(shape, pad_value, dtype=img.dtype)
+            padded[py1:py1 + h, px1:px1 + w] = img
+            img = padded
+            h, w = img.shape[:2]
+        if h != target_size or w != target_size:
+            interp = downscale_interpolation if (target_size < w or target_size < h) else upscale_interpolation
+            img = cv2.resize(img, (target_size, target_size), interpolation=interp)
+        return img
 
 
 # Semantic mapping from common Chinese/English expression stems to canonical UI/emotion keys
@@ -1200,12 +1224,326 @@ def add_outfit_from_psd(
     return manifest
 
 
-def extract_expressions_and_blink(
+def _fit_canvas_rgba(img: np.ndarray, cw: int, ch: int) -> np.ndarray:
+    """Fit ``img`` into ``(ch, cw, 4)`` matching V1 square-pad builds or rectangular PSD canvases."""
+    if img.shape[0] == ch and img.shape[1] == cw:
+        return img
+    if cw == ch:
+        return center_square_pad_resize(img, cw)
+    ih, iw = img.shape[:2]
+    scale = min(cw / max(1, iw), ch / max(1, ih))
+    nw = max(1, int(round(iw * scale)))
+    nh = max(1, int(round(ih * scale)))
+    interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
+    resized = cv2.resize(img, (nw, nh), interpolation=interp)
+    out = np.zeros((ch, cw, 4), dtype=np.uint8)
+    ox = (cw - nw) // 2
+    oy = (ch - nh) // 2
+    out[oy:oy + nh, ox:ox + nw] = resized
+    return out
+
+
+def _load_puppet_base_rgba(puppet_dir: Path, manifest: Dict[str, Any], cw: int, ch: int) -> Optional[np.ndarray]:
+    """Load the puppet's saved base canvas (`source.png`, etc.) as ``(ch, cw, 4)`` RGBA."""
+    cands = []
+    src_name = str(manifest.get("source") or "").strip()
+    if src_name:
+        cands.append(puppet_dir / src_name)
+    for fallback in ("source.png", "source.webp", "source.jpg", "source.jpeg"):
+        cands.append(puppet_dir / fallback)
+    for cand in cands:
+        if cand.is_file():
+            return _fit_canvas_rgba(np.array(Image.open(cand).convert("RGBA")), cw, ch)
+    return None
+
+
+def _run_v1_diff_batch(
     puppet_dir: Path,
+    manifest: Dict[str, Any],
+    *,
     source_dir: Optional[Path],
     base_name: str,
+    rel_base: str,
+    cw: int,
+    ch: int,
+    cb_x: int,
+    cb_y: int,
+    cb_w: int,
+    cb_h: int,
+    face: np.ndarray,
+    nose: np.ndarray,
+    hair_f: np.ndarray,
+    lash_r: np.ndarray,
+    white_r: np.ndarray,
+    ir_r: np.ndarray,
+    lash_l: np.ndarray,
+    white_l: np.ndarray,
+    ir_l: np.ndarray,
+    brow_r: np.ndarray,
+    brow_l: np.ndarray,
+    mouth_base: np.ndarray,
+    complete_occluded_eye: bool,
+    replace_existing: bool,
+) -> List[Dict[str, Any]]:
+    """Run pixel-exact V1 1:1 diff extraction across images in ``source_dir``."""
+    img_exts = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+    imgs: Dict[str, Path] = {}
+    if source_dir and source_dir.exists():
+        for p in sorted(source_dir.iterdir(), key=lambda x: x.name.lower()):
+            if p.is_file() and p.suffix.lower() in img_exts:
+                imgs[p.stem] = p
+
+    if not imgs:
+        return list(manifest.get("expressions") or []) if not replace_existing else []
+
+    base_arr: Optional[np.ndarray] = None
+    active_base_name = base_name.strip()
+    if active_base_name and active_base_name in imgs:
+        base_arr = _fit_canvas_rgba(
+            np.array(Image.open(imgs[active_base_name]).convert("RGBA")), cw, ch
+        )
+    elif not replace_existing:
+        base_arr = _load_puppet_base_rgba(puppet_dir, manifest, cw, ch)
+        active_base_name = ""
+
+    if base_arr is None:
+        return list(manifest.get("expressions") or []) if not replace_existing else []
+    if replace_existing and len(imgs) <= 1 and active_base_name in imgs:
+        return []
+
+    expr_root = puppet_dir / "expressions"
+    if replace_existing and expr_root.exists():
+        shutil.rmtree(expr_root)
+    expr_root.mkdir(parents=True, exist_ok=True)
+
+    face_clip = _dilate_mask((face[:, :, 3] > 20) | (nose[:, :, 3] > 20), 2)
+    hair_f_alpha = hair_f[:, :, 3].astype(np.float32)
+    hair_forbid = hair_f[:, :, 3] > 12
+    hair_fringe_ring = _dilate_mask(hair_f[:, :, 3] > 20, 2) & (~hair_forbid)
+    hair_atten = np.clip(1.0 - hair_f_alpha / 24.0, 0.0, 1.0)
+    base_features_union = (
+        (lash_r[:, :, 3] > 20) | (white_r[:, :, 3] > 20) | (ir_r[:, :, 3] > 20)
+        | (lash_l[:, :, 3] > 20) | (white_l[:, :, 3] > 20) | (ir_l[:, :, 3] > 20)
+        | (brow_r[:, :, 3] > 20) | (brow_l[:, :, 3] > 20) | (mouth_base[:, :, 3] > 20)
+    ) & (~hair_forbid)
+
+    face_under = face.copy().astype(np.float32)
+    na = nose[:, :, 3:4].astype(np.float32) / 255.0
+    face_under[:, :, :3] = nose[:, :, :3].astype(np.float32) * na + face_under[:, :, :3] * (1.0 - na)
+    face_under[:, :, 3:4] = np.clip(nose[:, :, 3:4].astype(np.float32) + face_under[:, :, 3:4] * (1.0 - na), 0, 255)
+    face_under_u8 = np.clip(face_under, 0, 255).astype(np.uint8)
+
+    mouth_x = float(manifest["anchors"]["mouthCenter"][0]) * cb_w + cb_x
+    mouth_y = float(manifest["anchors"]["mouthCenter"][1]) * cb_h + cb_y
+    mouth_w = max(48.0, float(manifest["anchors"]["mouthSize"][0]) * cb_w * 1.7)
+    mouth_h = max(48.0, float(manifest["anchors"]["mouthSize"][1]) * cb_h * 2.2)
+
+    yy, xx = np.mgrid[0:ch, 0:cw]
+    mouth_zone = (
+        (np.abs(xx - mouth_x) <= mouth_w * 0.52)
+        & (np.abs(yy - mouth_y) <= mouth_h * 0.56)
+    )
+
+    def _lower_eye_seed(w_arr: np.ndarray, l_arr: np.ndarray) -> np.ndarray:
+        w_mask = w_arr[:, :, 3] > 25
+        comb = w_mask | (l_arr[:, :, 3] > 35)
+        out = np.zeros_like(comb)
+        _, xs_e = np.where(w_mask)
+        if len(xs_e) < 6:
+            return _dilate_mask(comb, 1)
+        x_lo, x_hi = int(xs_e.min()) + 3, int(xs_e.max()) - 2
+        for x in range(x_lo, x_hi + 1):
+            wy = np.where(w_mask[:, x])[0]
+            if len(wy):
+                ymid = int(wy.max()) - 4
+                out[max(0, ymid - 4):min(ch, ymid + 5), x] = True
+        return out
+
+    seed_r = _lower_eye_seed(white_r, lash_r)
+    seed_l = _lower_eye_seed(white_l, lash_l)
+
+    def _box_for(mask_b: np.ndarray) -> Tuple[int, int, int, int]:
+        ys_b, xs_b = np.where(mask_b)
+        if len(xs_b) == 0:
+            return (0, 0, cw, ch)
+        return (int(xs_b.min()) - 28, int(ys_b.min()) - 42, int(xs_b.max()) + 28, int(ys_b.max()) + 20)
+
+    box_r = _box_for(seed_r | (lash_r[:, :, 3] > 20))
+    box_l = _box_for(seed_l | (lash_l[:, :, 3] > 20))
+
+    # Determine next free expr_XX index when appending incrementally
+    used_indices = set()
+    existing_slot_by_id: Dict[str, int] = {}
+    if not replace_existing:
+        for d in expr_root.iterdir():
+            m_idx = re.match(r"^expr_(\d+)$", d.name)
+            if m_idx:
+                used_indices.add(int(m_idx.group(1)))
+        for old_e in manifest.get("expressions") or []:
+            if isinstance(old_e, dict) and old_e.get("id") and int(old_e.get("version") or 1) < 2:
+                for lyr in old_e.get("layers") or []:
+                    m_rel = re.search(r"/expressions/expr_(\d+)/", str(lyr.get("relPath") or ""))
+                    if m_rel:
+                        existing_slot_by_id[str(old_e["id"])] = int(m_rel.group(1))
+                        break
+
+    next_free = 0
+    ordered_stems = sorted(
+        imgs.keys(),
+        key=lambda s: (_resolve_emotion_meta(s)[2], s.lower()),
+    )
+
+    extracted: List[Dict[str, Any]] = []
+    for pos_idx, stem in enumerate(ordered_stems):
+        label_en, emo_key, _ = _resolve_emotion_meta(stem)
+        if active_base_name and stem == active_base_name:
+            extracted.append({
+                "id": stem,
+                "label": stem,
+                "labelEn": label_en,
+                "emotionKey": emo_key,
+                "isBase": True,
+                "layers": [],
+            })
+            continue
+
+        if replace_existing:
+            slot_idx = pos_idx
+        elif stem in existing_slot_by_id:
+            slot_idx = existing_slot_by_id[stem]
+        else:
+            while next_free in used_indices:
+                next_free += 1
+            slot_idx = next_free
+            used_indices.add(slot_idx)
+
+        arr = _fit_canvas_rgba(
+            np.array(Image.open(imgs[stem]).convert("RGBA")), cw, ch
+        )
+        diff = np.abs(arr[:, :, :3].astype(np.int16) - base_arr[:, :, :3].astype(np.int16)).max(axis=2) > 9
+        arr_rgb = arr[:, :, :3].astype(np.int16)
+        cool_hair_fringe = (
+            hair_fringe_ring
+            & ((arr_rgb[:, :, 2] - arr_rgb[:, :, 0]) > 4)
+            & (arr_rgb.mean(axis=2) < 145)
+        )
+        hair_keep = (~hair_forbid) & (~cool_hair_fringe)
+        raw_mask = _dilate_mask(diff | base_features_union, 2) & face_clip & hair_keep
+
+        m_mouth = raw_mask & mouth_zone
+        forbid_eyes = mouth_zone | (~raw_mask) | hair_forbid
+        m_eye_r = raw_mask & _segment_expression_eye_mask(arr, face_under_u8, seed_r, box_r, forbid_eyes)
+        m_eye_l = raw_mask & _segment_expression_eye_mask(arr, face_under_u8, seed_l, box_l, forbid_eyes)
+        m_rest = raw_mask & (~mouth_zone) & (~m_eye_r) & (~m_eye_l)
+
+        subdir = expr_root / f"expr_{slot_idx:02d}"
+        if subdir.exists() and not replace_existing:
+            shutil.rmtree(subdir, ignore_errors=True)
+        subdir.mkdir(parents=True, exist_ok=True)
+        exp_layers: List[Dict[str, Any]] = []
+
+        parts = [
+            ("rest", m_rest, "face", 18.2, 0.14, 0.10),
+            ("eye_r", m_eye_r, "eye_r", 18.3, 0.15, 0.10),
+            ("eye_l", m_eye_l, "eye_l", 18.4, 0.15, 0.10),
+            ("mouth", m_mouth, "mouth", 18.5, 0.15, 0.10),
+        ]
+        built_canvases: Dict[str, np.ndarray] = {}
+        for role, m_part, _, _, _, _ in parts:
+            if not m_part.any():
+                continue
+            feathered = _feather_mask(m_part, 1.1) * hair_atten
+            keep_dilated = _dilate_mask(m_part, 3) & hair_keep
+            patch_arr = arr.copy()
+            patch_arr[:, :, 3] = np.where(
+                keep_dilated,
+                (feathered * arr[:, :, 3].astype(np.float32)).astype(np.uint8),
+                0,
+            )
+            built_canvases[role] = patch_arr
+
+        if complete_occluded_eye and "eye_r" in built_canvases and "rest" in built_canvases:
+            built_canvases["eye_r"], built_canvases["rest"] = _complete_occluded_outer_eye_and_brow(
+                built_canvases["eye_r"],
+                built_canvases["rest"],
+                arr,
+                lash_r,
+                white_r,
+                hair_forbid,
+                box_r,
+            )
+
+        for role, _, rig, z_idx, px, py in parts:
+            patch_arr = built_canvases.get(role)
+            if patch_arr is None:
+                continue
+            trimmed = _trim_rgba(patch_arr, pad=2)
+            if trimmed is None:
+                continue
+            crop, gx, gy, _, _ = trimmed
+            fname = f"{role}.png"
+            Image.fromarray(crop, mode="RGBA").save(subdir / fname)
+            exp_layers.append(
+                _make_layer_entry(
+                    crop, gx, gy, cw, ch, cb_x, cb_y, cb_w, cb_h,
+                    layer_id=f"expr_{slot_idx:02d}_{role}",
+                    tag=f"{stem}_{role}",
+                    label=f"{stem}-{role}",
+                    label_en=f"{label_en} ({role})",
+                    rig=rig,
+                    role=role,
+                    z_index=z_idx,
+                    parallax_x=px,
+                    parallax_y=py,
+                    rel_path=f"{rel_base}/expressions/expr_{slot_idx:02d}/{fname}",
+                )
+            )
+
+        extracted.append({
+            "id": stem,
+            "label": stem,
+            "labelEn": label_en,
+            "emotionKey": emo_key,
+            "isBase": False,
+            "layers": exp_layers,
+        })
+
+    if replace_existing:
+        # Preserve any V2 cross-pose expressions alongside rebuilt V1 list
+        kept_v2 = [e for e in (manifest.get("expressions") or []) if isinstance(e, dict) and int(e.get("version") or 1) >= 2]
+        by_id = {str(e["id"]) for e in extracted}
+        return extracted + [e for e in kept_v2 if str(e.get("id")) not in by_id]
+
+    prev_exprs = [e for e in (manifest.get("expressions") or []) if isinstance(e, dict) and e.get("id")]
+    new_by_id = {str(e["id"]): e for e in extracted}
+    has_new_base = any(bool(e.get("isBase")) for e in extracted)
+    merged: List[Dict[str, Any]] = []
+    seen: set[str] = set()
+    for old in prev_exprs:
+        oid = str(old["id"])
+        if oid in new_by_id:
+            merged.append(new_by_id[oid])
+            seen.add(oid)
+        else:
+            item = dict(old)
+            if has_new_base and item.get("isBase"):
+                item["isBase"] = False
+            merged.append(item)
+            seen.add(oid)
+    for item in extracted:
+        eid = str(item["id"])
+        if eid not in seen:
+            merged.append(item)
+            seen.add(eid)
+    return merged
+
+
+def _prepare_extraction_context(
+    puppet_dir: Path,
+    base_name: str,
     rel_prefix: str,
-    complete_occluded_eye: bool = True,
+    *,
+    rebuild_blink: bool,
 ) -> Dict[str, Any]:
     manifest_path = puppet_dir / "puppet.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -1217,14 +1555,14 @@ def extract_expressions_and_blink(
     cb_w, cb_h = max(1, int(cb["width"])), max(1, int(cb["height"]))
     rel_base = rel_prefix.rstrip("/")
 
-    # Normalize existing base layer relPath prefixes if caller requested a new prefix
     if rel_base:
         for item in manifest.get("layers", []):
+            if item.get("outfit") or "/outfits/" in str(item.get("relPath", "")):
+                continue
             fname = Path(item.get("relPath", "")).name
             if fname:
                 item["relPath"] = f"{rel_base}/layers/{fname}"
 
-    # Ensure anchors has headTilt
     eye_l_pt = manifest["anchors"]["eyeL"]
     eye_r_pt = manifest["anchors"]["eyeR"]
     dx_e = (eye_l_pt[0] - eye_r_pt[0]) * cb_w
@@ -1233,8 +1571,8 @@ def extract_expressions_and_blink(
         float(math.atan2(dy_e, dx_e)) if (dx_e * dx_e + dy_e * dy_e) > 1e-3 else 0.0, 5
     )
 
-    # Fix overlapping collar/neck AI chest skin if topwear sits over neck
-    _fix_neck_topwear_occlusion(puppet_dir, manifest, rel_base)
+    if rebuild_blink:
+        _fix_neck_topwear_occlusion(puppet_dir, manifest, rel_base)
 
     face = _load_layer_canvas(puppet_dir, manifest, ("face",))
     nose = _load_layer_canvas(puppet_dir, manifest, ("nose",))
@@ -1249,221 +1587,112 @@ def extract_expressions_and_blink(
     brow_l = _load_layer_canvas(puppet_dir, manifest, ("eyebrow-l", "eyebrow_l", "brow_l"))
     mouth_base = _load_layer_canvas(puppet_dir, manifest, ("mouth",))
 
-    # 1. Generate closed-eye blink layers
-    blink_layers: List[Dict[str, Any]] = []
-    layers_dir = puppet_dir / "layers"
-    for side, rig, lash, white, label, label_en in [
-        ("r", "blink_r", lash_r, white_r, "闭眼-右", "Closed Eye R"),
-        ("l", "blink_l", lash_l, white_l, "闭眼-左", "Closed Eye L"),
-    ]:
-        closed_canvas = _build_closed_eye_canvas(lash, white, cw, ch, side)
-        if closed_canvas is None:
-            continue
-        trimmed = _trim_rgba(closed_canvas, pad=2)
-        if trimmed is None:
-            continue
-        crop, gx, gy, _, _ = trimmed
-        fname = f"blink_closed_{side}.png"
-        Image.fromarray(crop, mode="RGBA").save(layers_dir / fname)
-        blink_layers.append(
-            _make_layer_entry(
-                crop, gx, gy, cw, ch, cb_x, cb_y, cb_w, cb_h,
-                layer_id=f"blink_closed_{side}",
-                tag=rig,
-                label=label,
-                label_en=label_en,
-                rig=rig,
-                role="blink_closed",
-                z_index=18.6 if side == "r" else 18.65,
-                parallax_x=0.15,
-                parallax_y=0.10,
-                rel_path=f"{rel_base}/layers/{fname}",
-            )
-        )
-    manifest["blinkLayers"] = blink_layers
-
-    # 2. Extract split expression overlays if source_dir has multiple images
-    expressions: List[Dict[str, Any]] = []
-    if source_dir and source_dir.exists():
-        pngs = {p.stem: p for p in sorted(source_dir.glob("*.png"))}
-        if base_name in pngs and len(pngs) > 1:
-            expr_root = puppet_dir / "expressions"
-            if expr_root.exists():
-                shutil.rmtree(expr_root)
-            expr_root.mkdir(parents=True, exist_ok=True)
-
-            base_arr = center_square_pad_resize(
-                np.array(Image.open(pngs[base_name]).convert("RGBA")), cw
-            )
-
-            face_clip = _dilate_mask((face[:, :, 3] > 20) | (nose[:, :, 3] > 20), 2)
-            hair_f_alpha = hair_f[:, :, 3].astype(np.float32)
-            hair_forbid = hair_f[:, :, 3] > 12
-            hair_fringe_ring = _dilate_mask(hair_f[:, :, 3] > 20, 2) & (~hair_forbid)
-            hair_atten = np.clip(1.0 - hair_f_alpha / 24.0, 0.0, 1.0)
-            base_features_union = (
-                (lash_r[:, :, 3] > 20) | (white_r[:, :, 3] > 20) | (ir_r[:, :, 3] > 20)
-                | (lash_l[:, :, 3] > 20) | (white_l[:, :, 3] > 20) | (ir_l[:, :, 3] > 20)
-                | (brow_r[:, :, 3] > 20) | (brow_l[:, :, 3] > 20) | (mouth_base[:, :, 3] > 20)
-            ) & (~hair_forbid)
-
-            # Bare skin + nose underneath overlays for clean connected-component eye separation
-            face_under = face.copy().astype(np.float32)
-            na = nose[:, :, 3:4].astype(np.float32) / 255.0
-            face_under[:, :, :3] = nose[:, :, :3].astype(np.float32) * na + face_under[:, :, :3] * (1.0 - na)
-            face_under[:, :, 3:4] = np.clip(nose[:, :, 3:4].astype(np.float32) + face_under[:, :, 3:4] * (1.0 - na), 0, 255)
-            face_under_u8 = np.clip(face_under, 0, 255).astype(np.uint8)
-
-            mouth_x = float(manifest["anchors"]["mouthCenter"][0]) * cb_w + cb_x
-            mouth_y = float(manifest["anchors"]["mouthCenter"][1]) * cb_h + cb_y
-            mouth_w = max(48.0, float(manifest["anchors"]["mouthSize"][0]) * cb_w * 1.7)
-            mouth_h = max(48.0, float(manifest["anchors"]["mouthSize"][1]) * cb_h * 2.2)
-
-            yy, xx = np.mgrid[0:ch, 0:cw]
-            mouth_zone = (
-                (np.abs(xx - mouth_x) <= mouth_w * 0.52)
-                & (np.abs(yy - mouth_y) <= mouth_h * 0.56)
-            )
-
-            # Seed strictly inside horizontal sclera core (inset 3px from nose bridge so slanted angry brows never touch seed)
-            def _lower_eye_seed(w_arr: np.ndarray, l_arr: np.ndarray) -> np.ndarray:
-                w_mask = w_arr[:, :, 3] > 25
-                comb = w_mask | (l_arr[:, :, 3] > 35)
-                out = np.zeros_like(comb)
-                ys_e, xs_e = np.where(w_mask)
-                if len(xs_e) < 6:
-                    return _dilate_mask(comb, 1)
-                x_lo, x_hi = int(xs_e.min()) + 3, int(xs_e.max()) - 2
-                for x in range(x_lo, x_hi + 1):
-                    wy = np.where(w_mask[:, x])[0]
-                    if len(wy):
-                        ymid = int(wy.max()) - 4
-                        out[max(0, ymid - 4):min(ch, ymid + 5), x] = True
-                return out
-
-            seed_r = _lower_eye_seed(white_r, lash_r)
-            seed_l = _lower_eye_seed(white_l, lash_l)
-
-            def _box_for(mask_b: np.ndarray) -> Tuple[int, int, int, int]:
-                ys_b, xs_b = np.where(mask_b)
-                if len(xs_b) == 0:
-                    return (0, 0, cw, ch)
-                return (int(xs_b.min()) - 28, int(ys_b.min()) - 42, int(xs_b.max()) + 28, int(ys_b.max()) + 20)
-
-            box_r = _box_for(seed_r | (lash_r[:, :, 3] > 20))
-            box_l = _box_for(seed_l | (lash_l[:, :, 3] > 20))
-
-            # Order expression stems cleanly (Normal first, then happy/shy/surprised/angry/sad)
-            ordered_stems = sorted(
-                pngs.keys(),
-                key=lambda s: (_resolve_emotion_meta(s)[2], s.lower()),
-            )
-
-            for idx, stem in enumerate(ordered_stems):
-                label_en, emo_key, _ = _resolve_emotion_meta(stem)
-                if stem == base_name:
-                    expressions.append({
-                        "id": stem,
-                        "label": stem,
-                        "labelEn": label_en,
-                        "emotionKey": emo_key,
-                        "isBase": True,
-                        "layers": [],
-                    })
-                    continue
-
-                arr = center_square_pad_resize(
-                    np.array(Image.open(pngs[stem]).convert("RGBA")), cw
+    if rebuild_blink or not manifest.get("blinkLayers"):
+        blink_layers: List[Dict[str, Any]] = []
+        layers_dir = puppet_dir / "layers"
+        for side, rig, lash, white, label, label_en in [
+            ("r", "blink_r", lash_r, white_r, "闭眼-右", "Closed Eye R"),
+            ("l", "blink_l", lash_l, white_l, "闭眼-左", "Closed Eye L"),
+        ]:
+            closed_canvas = _build_closed_eye_canvas(lash, white, cw, ch, side)
+            if closed_canvas is None:
+                continue
+            trimmed = _trim_rgba(closed_canvas, pad=2)
+            if trimmed is None:
+                continue
+            crop, gx, gy, _, _ = trimmed
+            fname = f"blink_closed_{side}.png"
+            Image.fromarray(crop, mode="RGBA").save(layers_dir / fname)
+            blink_layers.append(
+                _make_layer_entry(
+                    crop, gx, gy, cw, ch, cb_x, cb_y, cb_w, cb_h,
+                    layer_id=f"blink_closed_{side}",
+                    tag=rig,
+                    label=label,
+                    label_en=label_en,
+                    rig=rig,
+                    role="blink_closed",
+                    z_index=18.6 if side == "r" else 18.65,
+                    parallax_x=0.15,
+                    parallax_y=0.10,
+                    rel_path=f"{rel_base}/layers/{fname}",
                 )
-                diff = np.abs(arr[:, :, :3].astype(np.int16) - base_arr[:, :, :3].astype(np.int16)).max(axis=2) > 9
-                # Suppress cool-navy front-hair fringe pixels right around 19_front_hair
-                arr_rgb = arr[:, :, :3].astype(np.int16)
-                cool_hair_fringe = (
-                    hair_fringe_ring
-                    & ((arr_rgb[:, :, 2] - arr_rgb[:, :, 0]) > 4)
-                    & (arr_rgb.mean(axis=2) < 145)
-                )
-                hair_keep = (~hair_forbid) & (~cool_hair_fringe)
-                raw_mask = _dilate_mask(diff | base_features_union, 2) & face_clip & hair_keep
+            )
+        manifest["blinkLayers"] = blink_layers
 
-                m_mouth = raw_mask & mouth_zone
-                forbid_eyes = mouth_zone | (~raw_mask) | hair_forbid
-                m_eye_r = raw_mask & _segment_expression_eye_mask(arr, face_under_u8, seed_r, box_r, forbid_eyes)
-                m_eye_l = raw_mask & _segment_expression_eye_mask(arr, face_under_u8, seed_l, box_l, forbid_eyes)
-                m_rest = raw_mask & (~mouth_zone) & (~m_eye_r) & (~m_eye_l)
+    return {
+        "manifest_path": manifest_path,
+        "manifest": manifest,
+        "rel_base": rel_base,
+        "cw": cw, "ch": ch,
+        "cb_x": cb_x, "cb_y": cb_y, "cb_w": cb_w, "cb_h": cb_h,
+        "face": face, "nose": nose, "hair_f": hair_f,
+        "lash_r": lash_r, "white_r": white_r, "ir_r": ir_r,
+        "lash_l": lash_l, "white_l": white_l, "ir_l": ir_l,
+        "brow_r": brow_r, "brow_l": brow_l, "mouth_base": mouth_base,
+    }
 
-                subdir = expr_root / f"expr_{idx:02d}"
-                subdir.mkdir(parents=True, exist_ok=True)
-                exp_layers: List[Dict[str, Any]] = []
 
-                parts = [
-                    ("rest", m_rest, "face", 18.2, 0.14, 0.10),
-                    ("eye_r", m_eye_r, "eye_r", 18.3, 0.15, 0.10),
-                    ("eye_l", m_eye_l, "eye_l", 18.4, 0.15, 0.10),
-                    ("mouth", m_mouth, "mouth", 18.5, 0.15, 0.10),
-                ]
-                built_canvases: Dict[str, np.ndarray] = {}
-                for role, m_part, _, _, _, _ in parts:
-                    if not m_part.any():
-                        continue
-                    feathered = _feather_mask(m_part, 1.1) * hair_atten
-                    keep_dilated = _dilate_mask(m_part, 3) & hair_keep
-                    patch_arr = arr.copy()
-                    patch_arr[:, :, 3] = np.where(
-                        keep_dilated,
-                        (feathered * arr[:, :, 3].astype(np.float32)).astype(np.uint8),
-                        0,
-                    )
-                    built_canvases[role] = patch_arr
+def extract_expressions_and_blink(
+    puppet_dir: Path,
+    source_dir: Optional[Path],
+    base_name: str,
+    rel_prefix: str,
+    complete_occluded_eye: bool = True,
+) -> Dict[str, Any]:
+    ctx = _prepare_extraction_context(puppet_dir, base_name, rel_prefix, rebuild_blink=True)
+    manifest = ctx["manifest"]
+    manifest["expressions"] = _run_v1_diff_batch(
+        puppet_dir,
+        manifest,
+        source_dir=source_dir,
+        base_name=base_name,
+        rel_base=ctx["rel_base"],
+        cw=ctx["cw"], ch=ctx["ch"],
+        cb_x=ctx["cb_x"], cb_y=ctx["cb_y"], cb_w=ctx["cb_w"], cb_h=ctx["cb_h"],
+        face=ctx["face"], nose=ctx["nose"], hair_f=ctx["hair_f"],
+        lash_r=ctx["lash_r"], white_r=ctx["white_r"], ir_r=ctx["ir_r"],
+        lash_l=ctx["lash_l"], white_l=ctx["white_l"], ir_l=ctx["ir_l"],
+        brow_r=ctx["brow_r"], brow_l=ctx["brow_l"], mouth_base=ctx["mouth_base"],
+        complete_occluded_eye=complete_occluded_eye,
+        replace_existing=True,
+    )
+    ctx["manifest_path"].write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    return manifest
 
-                if complete_occluded_eye and "eye_r" in built_canvases and "rest" in built_canvases:
-                    built_canvases["eye_r"], built_canvases["rest"] = _complete_occluded_outer_eye_and_brow(
-                        built_canvases["eye_r"],
-                        built_canvases["rest"],
-                        arr,
-                        lash_r,
-                        white_r,
-                        hair_forbid,
-                        box_r,
-                    )
 
-                for role, _, rig, z_idx, px, py in parts:
-                    patch_arr = built_canvases.get(role)
-                    if patch_arr is None:
-                        continue
-                    trimmed = _trim_rgba(patch_arr, pad=2)
-                    if trimmed is None:
-                        continue
-                    crop, gx, gy, _, _ = trimmed
-                    fname = f"{role}.png"
-                    Image.fromarray(crop, mode="RGBA").save(subdir / fname)
-                    exp_layers.append(
-                        _make_layer_entry(
-                            crop, gx, gy, cw, ch, cb_x, cb_y, cb_w, cb_h,
-                            layer_id=f"expr_{idx:02d}_{role}",
-                            tag=f"{stem}_{role}",
-                            label=f"{stem}-{role}",
-                            label_en=f"{label_en} ({role})",
-                            rig=rig,
-                            role=role,
-                            z_index=z_idx,
-                            parallax_x=px,
-                            parallax_y=py,
-                            rel_path=f"{rel_base}/expressions/expr_{idx:02d}/{fname}",
-                        )
-                    )
-
-                expressions.append({
-                    "id": stem,
-                    "label": stem,
-                    "labelEn": label_en,
-                    "emotionKey": emo_key,
-                    "isBase": False,
-                    "layers": exp_layers,
-                })
-
-    manifest["expressions"] = expressions
-    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+def extract_same_pose_expressions(
+    puppet_dir: Path,
+    source_dir: Path,
+    *,
+    base_name: str = "",
+    rel_prefix: str = "",
+    replace_existing: bool = False,
+    complete_occluded_eye: bool = True,
+) -> Dict[str, Any]:
+    """Incrementally extract crisp 1:1 pixel-diff expressions onto an existing same-pose puppet
+    without rebuilding body layers or touching installed outfits.
+    """
+    ctx = _prepare_extraction_context(puppet_dir, base_name, rel_prefix, rebuild_blink=False)
+    manifest = ctx["manifest"]
+    manifest["expressions"] = _run_v1_diff_batch(
+        puppet_dir,
+        manifest,
+        source_dir=source_dir,
+        base_name=base_name,
+        rel_base=ctx["rel_base"],
+        cw=ctx["cw"], ch=ctx["ch"],
+        cb_x=ctx["cb_x"], cb_y=ctx["cb_y"], cb_w=ctx["cb_w"], cb_h=ctx["cb_h"],
+        face=ctx["face"], nose=ctx["nose"], hair_f=ctx["hair_f"],
+        lash_r=ctx["lash_r"], white_r=ctx["white_r"], ir_r=ctx["ir_r"],
+        lash_l=ctx["lash_l"], white_l=ctx["white_l"], ir_l=ctx["ir_l"],
+        brow_r=ctx["brow_r"], brow_l=ctx["brow_l"], mouth_base=ctx["mouth_base"],
+        complete_occluded_eye=complete_occluded_eye,
+        replace_existing=replace_existing,
+    )
+    tmp = ctx["manifest_path"].with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(ctx["manifest_path"])
     return manifest
 
 

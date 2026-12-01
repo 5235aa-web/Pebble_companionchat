@@ -180,7 +180,7 @@ async def parse_attachment_endpoint(
         data = await _read_upload(file, max_bytes=max_bytes)
         effective_frames_json = frames_json or ""
         if not effective_frames_json.strip() and frames_file is not None:
-            raw_frames = await _read_upload(frames_file, max_bytes=MAX_UPLOAD_BYTES)
+            raw_frames = await _read_upload(frames_file, max_bytes=MAX_VIDEO_BYTES)
             effective_frames_json = raw_frames.decode("utf-8", errors="replace")
         wav_bytes: Optional[bytes] = None
         if enable_stt and audio_wav is not None:

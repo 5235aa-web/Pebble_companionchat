@@ -390,3 +390,35 @@ export function matchCompanionLive2dCue(
 ): Promise<{ matchedPoseId: string | null; posesIndex: PuppetPosesIndex; puppet: PuppetManifest | null }> {
   return post(`/companions/${encodeURIComponent(companionId)}/live2d/cue`, req)
 }
+
+export async function extractSamePoseExpressions(opts: {
+  companionId: string
+  poseId?: string
+  baseName?: string
+  replaceExisting?: boolean
+  saveToAssets?: boolean
+  labels?: string[]
+  assetIds?: number[]
+  files?: File[]
+}): Promise<{ puppet: PuppetManifest | null }> {
+  const fd = new FormData()
+  fd.append('companionId', opts.companionId)
+  if (opts.poseId) fd.append('poseId', opts.poseId)
+  if (opts.baseName) fd.append('baseName', opts.baseName)
+  fd.append('replaceExisting', String(Boolean(opts.replaceExisting)))
+  fd.append('saveToAssets', String(Boolean(opts.saveToAssets)))
+  fd.append('labelsJson', JSON.stringify(opts.labels ?? []))
+  fd.append('assetIdsJson', JSON.stringify(opts.assetIds ?? []))
+  for (const f of opts.files ?? []) {
+    fd.append('files', f)
+  }
+  const resp = await fetch(`${getDirectBase()}/inochi2d/expressions/extract`, {
+    method: 'POST',
+    body: fd,
+  })
+  if (!resp.ok) {
+    const txt = await resp.text().catch(() => resp.statusText)
+    throw new Error(txt || `HTTP ${resp.status}`)
+  }
+  return (await resp.json()) as { puppet: PuppetManifest | null }
+}

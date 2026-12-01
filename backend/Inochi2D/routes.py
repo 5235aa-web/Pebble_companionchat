@@ -139,6 +139,94 @@ def _clean_stem(raw: str, fallback: str) -> str:
     return s[:64] or fallback
 
 
+async def _stage_images_into_dir(
+    companion_id: str,
+    dest_dir: Path,
+    *,
+    labels_json: str,
+    asset_ids_json: str,
+    files: List[UploadFile],
+    save_to_assets: bool,
+) -> List[Path]:
+    """Stage selected ``companion_assets`` and uploaded images into ``dest_dir``."""
+    try:
+        custom_labels = json.loads(labels_json or "[]")
+        asset_ids = json.loads(asset_ids_json or "[]")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"无效的 JSON 参数: {exc}")
+
+    if not isinstance(custom_labels, list):
+        custom_labels = []
+    if not isinstance(asset_ids, list):
+        asset_ids = []
+
+    if dest_dir.exists():
+        shutil.rmtree(dest_dir, ignore_errors=True)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    staged: List[Path] = []
+    existing_count = len(companion_db.get_companion_assets(companion_id))
+
+    for idx, aid in enumerate(asset_ids):
+        try:
+            src_path, asset_name = service.resolve_asset_image(companion_id, int(aid))
+        except (ValueError, TypeError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        raw_lbl = str(custom_labels[idx]) if idx < len(custom_labels) and custom_labels[idx] else asset_name
+        stem = _clean_stem(raw_lbl, f"expr_{idx:02d}")
+        dest = dest_dir / f"{stem}{src_path.suffix.lower() or '.png'}"
+        if dest.exists():
+            dest = dest_dir / f"{stem}_{idx:02d}{src_path.suffix.lower() or '.png'}"
+        shutil.copy2(src_path, dest)
+        staged.append(dest)
+
+    offset = len(staged)
+    for fidx, uf in enumerate(files):
+        orig_name = uf.filename or f"upload_{fidx}.png"
+        suffix = Path(orig_name).suffix.lower()
+        if suffix not in _ALLOWED_IMG_EXT:
+            raise HTTPException(status_code=400, detail=f"不支持的图片格式: {orig_name}")
+        data = await uf.read()
+        if not data:
+            continue
+
+        lbl_idx = offset + fidx
+        raw_lbl = (
+            str(custom_labels[lbl_idx])
+            if lbl_idx < len(custom_labels) and custom_labels[lbl_idx]
+            else Path(orig_name).stem
+        )
+        stem = _clean_stem(raw_lbl, f"expr_{lbl_idx:02d}")
+        dest = dest_dir / f"{stem}{suffix}"
+        if dest.exists():
+            dest = dest_dir / f"{stem}_{lbl_idx:02d}{suffix}"
+        dest.write_bytes(data)
+        staged.append(dest)
+
+        if save_to_assets:
+            ext = infer_ext(orig_name, "png")
+            semantic_type = classify_media_kind(ext, "emotion")
+            target_dir = COMPANION_ASSETS_DIR / companion_id / semantic_type
+            target_dir.mkdir(parents=True, exist_ok=True)
+            asset_disk = target_dir / f"{uuid.uuid4().hex[:10]}.{ext}"
+            asset_disk.write_bytes(data)
+            rel_path = asset_disk.resolve().relative_to(DATA_ROOT.resolve()).as_posix()
+            companion_db.add_companion_asset(companion_id, {
+                "asset_type": semantic_type,
+                "name": stem,
+                "ext": ext,
+                "mime_type": infer_mime(ext),
+                "rel_path": rel_path,
+                "source_uri": f"embeded://assets/{semantic_type}/{asset_disk.name}",
+                "size_bytes": len(data),
+                "sort_order": existing_count + fidx,
+            })
+
+    if not staged:
+        raise HTTPException(status_code=400, detail="请至少选择或上传 1 张图片")
+    return staged
+
+
 @router.post("/build-pack")
 async def build_puppet_pack(
     companionId: str = Form(...),
@@ -163,85 +251,16 @@ async def build_puppet_pack(
     if not companion_db.get_companion(companionId):
         raise HTTPException(status_code=404, detail="Companion not found")
 
-    try:
-        custom_labels = json.loads(labelsJson or "[]")
-        asset_ids = json.loads(assetIdsJson or "[]")
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=f"无效的 JSON 参数: {exc}")
-
-    if not isinstance(custom_labels, list):
-        custom_labels = []
-    if not isinstance(asset_ids, list):
-        asset_ids = []
-
     pdir = service.companion_puppet_dir(companionId)
     pack_dir = pdir / "_work" / "pack_src"
-    if pack_dir.exists():
-        shutil.rmtree(pack_dir, ignore_errors=True)
-    pack_dir.mkdir(parents=True, exist_ok=True)
-
-    staged: List[Path] = []
-    existing_count = len(companion_db.get_companion_assets(companionId))
-
-    # 1) Stage selected existing companion_assets images
-    for idx, aid in enumerate(asset_ids):
-        try:
-            src_path, asset_name = service.resolve_asset_image(companionId, int(aid))
-        except (ValueError, TypeError, FileNotFoundError) as exc:
-            raise HTTPException(status_code=404, detail=str(exc))
-        raw_lbl = str(custom_labels[idx]) if idx < len(custom_labels) and custom_labels[idx] else asset_name
-        stem = _clean_stem(raw_lbl, f"expr_{idx:02d}")
-        dest = pack_dir / f"{stem}{src_path.suffix.lower() or '.png'}"
-        if dest.exists():
-            dest = pack_dir / f"{stem}_{idx:02d}{src_path.suffix.lower() or '.png'}"
-        shutil.copy2(src_path, dest)
-        staged.append(dest)
-
-    # 2) Stage newly uploaded files (optionally persist to companion_assets without altering card_format)
-    offset = len(staged)
-    for fidx, uf in enumerate(files):
-        orig_name = uf.filename or f"upload_{fidx}.png"
-        suffix = Path(orig_name).suffix.lower()
-        if suffix not in _ALLOWED_IMG_EXT:
-            raise HTTPException(status_code=400, detail=f"不支持的图片格式: {orig_name}")
-        data = await uf.read()
-        if not data:
-            continue
-
-        lbl_idx = offset + fidx
-        raw_lbl = (
-            str(custom_labels[lbl_idx])
-            if lbl_idx < len(custom_labels) and custom_labels[lbl_idx]
-            else Path(orig_name).stem
-        )
-        stem = _clean_stem(raw_lbl, f"expr_{lbl_idx:02d}")
-        dest = pack_dir / f"{stem}{suffix}"
-        if dest.exists():
-            dest = pack_dir / f"{stem}_{lbl_idx:02d}{suffix}"
-        dest.write_bytes(data)
-        staged.append(dest)
-
-        if saveToAssets:
-            ext = infer_ext(orig_name, "png")
-            semantic_type = classify_media_kind(ext, "emotion")
-            target_dir = COMPANION_ASSETS_DIR / companionId / semantic_type
-            target_dir.mkdir(parents=True, exist_ok=True)
-            asset_disk = target_dir / f"{uuid.uuid4().hex[:10]}.{ext}"
-            asset_disk.write_bytes(data)
-            rel_path = asset_disk.resolve().relative_to(DATA_ROOT.resolve()).as_posix()
-            companion_db.add_companion_asset(companionId, {
-                "asset_type": semantic_type,
-                "name": stem,
-                "ext": ext,
-                "mime_type": infer_mime(ext),
-                "rel_path": rel_path,
-                "source_uri": f"embeded://assets/{semantic_type}/{asset_disk.name}",
-                "size_bytes": len(data),
-                "sort_order": existing_count + fidx,
-            })
-
-    if not staged:
-        raise HTTPException(status_code=400, detail="请至少选择或上传 1 张图片")
+    staged = await _stage_images_into_dir(
+        companionId,
+        pack_dir,
+        labels_json=labelsJson,
+        asset_ids_json=assetIdsJson,
+        files=files,
+        save_to_assets=saveToAssets,
+    )
 
     chosen_idx = max(0, min(len(staged) - 1, int(baseIndex)))
     base_src = staged[chosen_idx]
@@ -420,3 +439,42 @@ async def delete_outfit(
 async def cancel_build(companion_id: str = Query(..., alias="companionId")):
     job = await service.cancel_build_job(companion_id)
     return {"job": job}
+
+
+@router.post("/expressions/extract")
+async def extract_same_pose_expressions_route(
+    companionId: str = Form(...),
+    poseId: str = Form(""),
+    baseName: str = Form(""),
+    replaceExisting: bool = Form(False),
+    saveToAssets: bool = Form(False),
+    labelsJson: str = Form("[]"),
+    assetIdsJson: str = Form("[]"),
+    files: List[UploadFile] = File(default=[]),
+):
+    """Incrementally extract crisp 1:1 V1 same-pose expression overlays without GPU rebuild or outfit loss."""
+    if not companion_db.get_companion(companionId):
+        raise HTTPException(status_code=404, detail="Companion not found")
+
+    pdir = service.companion_puppet_dir(companionId)
+    stage_dir = pdir / "_work" / f"v1_src_{uuid.uuid4().hex[:6]}"
+    try:
+        await _stage_images_into_dir(
+            companionId,
+            stage_dir,
+            labels_json=labelsJson,
+            asset_ids_json=assetIdsJson,
+            files=files,
+            save_to_assets=saveToAssets,
+        )
+        return service.extract_same_pose_v1_expressions(
+            companion_id=companionId,
+            source_dir=stage_dir,
+            base_name=baseName,
+            pose_id=poseId,
+            replace_existing=replaceExisting,
+        )
+    except (ValueError, RuntimeError, FileNotFoundError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)

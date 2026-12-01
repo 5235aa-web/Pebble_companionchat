@@ -349,7 +349,107 @@ class TurnLockAndPendingMessageTest(unittest.TestCase):
             stored = db.list_messages(self.session_id)
             self.assertEqual([m["content"] for m in stored], ["@Alice hi", "Hello there!"])
 
-        asyncio.run(scenario())
+    def test_video_overload_retries_with_compact_storyboard_in_group(self):
+        import io
+        from PIL import Image
+        from backend import attachment_parser as ap
+
+        frames = []
+        for i in range(60):
+            buf = io.BytesIO()
+            Image.new("RGB", (64, 36), (i * 4 % 255, 120, 200)).save(buf, "JPEG")
+            url = ap.save_attachment_bytes("jpg", buf.getvalue(), prefix="vf_")
+            frames.append({"time": round(i * 1.5, 2), "url": url})
+        att = {
+            "kind": "video",
+            "name": "grp.mp4",
+            "duration": 90.0,
+            "width": 640,
+            "height": 360,
+            "frames": frames,
+            "transcript": "",
+        }
+        self.addCleanup(ap.delete_video_assets, att)
+
+        calls = []
+
+        async def fake_stream(messages, **_kwargs):
+            user_msg = [m for m in messages if m.get("role") == "user"][-1]
+            img_count = sum(
+                1
+                for p in (user_msg.get("content") if isinstance(user_msg.get("content"), list) else [])
+                if isinstance(p, dict) and p.get("type") == "image_url"
+            )
+            calls.append(img_count)
+            if len(calls) == 1:
+                yield {"type": "error", "message": "HTTP 413: payload too large"}
+                return
+            yield {"type": "content", "content": "群里看到视频了"}
+
+        async def scenario():
+            ap.IMAGE_REJECTED.clear()
+            members = db.list_members(self.session_id)
+            events = []
+            with (
+                patch("backend.group_sessions.turn.call_llm_stream", side_effect=fake_stream),
+                patch("backend.group_sessions.memory.schedule_extraction"),
+                patch("backend.group_sessions.prompt.load_global_prompts", return_value={}),
+            ):
+                async for ev in turn.generate_turn(
+                    self.session_id,
+                    {"provider_type": "openai", "model": "grp-vision-test"},
+                    members[0],
+                    [],
+                    members,
+                    pending_message={
+                        "content": "看看这个视频",
+                        "role": "user",
+                        "speaker_id": "user",
+                        "speaker_name": "You",
+                        "kind": "say",
+                        "attachments": [att],
+                    },
+                ):
+                    events.append(ev)
+            return events
+
+        try:
+            events = asyncio.run(scenario())
+            self.assertEqual(calls, [7, 4])
+            self.assertNotIn(("openai", "grp-vision-test"), ap.IMAGE_REJECTED)
+            done_ev = next(e for e in events if e["type"] == "done")
+            self.assertEqual(done_ev["message"]["content"], "群里看到视频了")
+        finally:
+            ap.IMAGE_REJECTED.clear()
+
+    def test_group_clear_messages_and_delete_session_purge_attachments(self):
+        from backend import attachment_parser as ap
+
+        def make_att():
+            v_url = ap.save_attachment_bytes("mp4", b"grp-video")
+            f_url = ap.save_attachment_bytes("jpg", b"grp-frame", prefix="vf_")
+            att = {
+                "kind": "video",
+                "name": "room.mp4",
+                "url": v_url,
+                "poster_url": f_url,
+                "frames": [{"time": 0.1, "url": f_url}],
+            }
+            self.addCleanup(ap.delete_image, v_url)
+            self.addCleanup(ap.delete_video_assets, att)
+            return att
+
+        att1 = make_att()
+        db.add_message(self.session_id, "look", role="user", speaker_id="user", attachments=[att1])
+        self.assertEqual(db.clear_messages(self.session_id), 1)
+        for u in ap.iter_attachment_urls(att1):
+            self.assertIsNone(ap.resolve_image_path(u))
+
+        att2 = make_att()
+        db.add_message(self.session_id, "look again", role="user", speaker_id="user", attachments=[att2])
+        db.delete_session(self.session_id)
+        for u in ap.iter_attachment_urls(att2):
+            self.assertIsNone(ap.resolve_image_path(u))
 
     def test_replace_message_id_deletes_old_reply_and_stores_replacement(self):
         conn = companion_db._get_conn()

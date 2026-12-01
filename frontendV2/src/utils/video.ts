@@ -97,6 +97,26 @@ function waitForEvent(
   })
 }
 
+async function resolveFiniteDuration(video: HTMLVideoElement): Promise<number> {
+  if (Number.isFinite(video.duration) && video.duration > 0) {
+    return Number(video.duration)
+  }
+  try {
+    const seekEnd = waitForEvent(video, 'seeked', 'error', 1500)
+    video.currentTime = 1e10
+    await seekEnd
+    const resolved = Number.isFinite(video.duration) && video.duration > 0 ? Number(video.duration) : 0
+    if (resolved > 0) {
+      const seekStart = waitForEvent(video, 'seeked', 'error', 1500)
+      video.currentTime = 0
+      await seekStart.catch(() => {})
+    }
+    return resolved
+  } catch {
+    return 0
+  }
+}
+
 async function extractFramesInBrowser(
   file: File,
 ): Promise<{ frames: ExtractedVideoFrame[]; duration: number; width: number; height: number }> {
@@ -111,9 +131,9 @@ async function extractFramesInBrowser(
     await waitForEvent(video, 'loadeddata', 'error', 8000)
     const width = Number(video.videoWidth || 0)
     const height = Number(video.videoHeight || 0)
-    const duration = Number.isFinite(video.duration) ? Number(video.duration) : 0
-    if (!width || !height) {
-      return { frames: [], duration: 0, width: 0, height: 0 }
+    const duration = await resolveFiniteDuration(video)
+    if (!width || !height || duration <= 0) {
+      return { frames: [], duration: 0, width, height }
     }
 
     const scale = Math.min(1, MAX_FRAME_DIM / Math.max(width, height))
@@ -140,8 +160,12 @@ async function extractFramesInBrowser(
           frames.push({ time: ts, data_url: dataUrl })
         }
       } catch {
-        // Skip a single frame seek glitch; FFmpeg fallback covers full failure.
+        // Skip a single frame seek glitch; backend validates coverage and falls back to FFmpeg.
       }
+    }
+
+    if (duration > 2.0 && frames.length <= 1) {
+      return { frames: [], duration: Number(duration.toFixed(2)), width, height }
     }
 
     return {

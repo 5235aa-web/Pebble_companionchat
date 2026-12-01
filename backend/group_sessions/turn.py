@@ -21,6 +21,13 @@ import math
 import re
 from typing import AsyncGenerator, Dict, List, Optional
 
+from ..attachment_parser import (
+    IMAGE_REJECTED,
+    has_image_parts,
+    is_image_overload_rejection,
+    is_image_unsupported_rejection,
+    strip_image_parts,
+)
 from ..audio_input import (
     AUDIO_REJECTED,
     first_or_none,
@@ -457,6 +464,21 @@ async def _turn_stream(
         prefix_text=f"{user_name}:",
     )
 
+    has_images = has_image_parts(send_messages)
+    no_image_messages = strip_image_parts(send_messages) if has_images else send_messages
+    image_sent = False
+    if has_images and audio_key in IMAGE_REJECTED:
+        logger.info("Image parts skipped in group chat for %s/%s: refused earlier", *audio_key)
+        send_messages = no_image_messages
+    elif has_images:
+        image_sent = True
+
+    has_recent_video = any(
+        isinstance(a, dict) and a.get("kind") == "video"
+        for m in visible[-3:]
+        for a in (m.get("attachments") or [])
+    )
+
     def _open_stream(msgs):
         return call_llm_stream(
             provider_type=str(llm_config.get("provider_type") or ""),
@@ -483,7 +505,48 @@ async def _turn_stream(
             *audio_key,
         )
         AUDIO_REJECTED.add(audio_key)
-        stream = _open_stream(text_messages)
+        send_messages = text_messages
+        no_image_messages = strip_image_parts(send_messages) if has_image_parts(send_messages) else send_messages
+        if not image_sent and has_image_parts(send_messages):
+            send_messages = no_image_messages
+        stream = _open_stream(send_messages)
+        pending = await first_or_none(stream)
+
+    if image_sent and has_recent_video and is_image_overload_rejection(pending):
+        for compact_budget in (4, 2):
+            logger.info(
+                "%s/%s hit image/context limit in group chat; retrying compact storyboard (%d sheets)",
+                audio_key[0],
+                audio_key[1],
+                compact_budget,
+            )
+            rebuilt = prompt.build_messages(
+                session,
+                members,
+                speaker,
+                visible,
+                memories=memories,
+                compaction=compaction,
+                video_max_image_parts=compact_budget,
+                video_compact=True,
+            )
+            if audio_sent and audio_key not in AUDIO_REJECTED:
+                rebuilt, _, _, _ = prepare_audio_messages(
+                    rebuilt, llm_config, audio_file_path, prefix_text=f"{user_name}:"
+                )
+            stream = _open_stream(rebuilt)
+            pending = await first_or_none(stream)
+            if not is_image_overload_rejection(pending):
+                send_messages = rebuilt
+                break
+
+    if image_sent and is_image_unsupported_rejection(pending):
+        logger.info(
+            "%s/%s rejected image_url in group chat, retrying with text-only context",
+            *audio_key,
+        )
+        IMAGE_REJECTED.add(audio_key)
+        stream = _open_stream(no_image_messages)
         pending = await first_or_none(stream)
 
     chunks: List[str] = []

@@ -5,8 +5,10 @@ import base64
 import io
 import json
 import os
+import subprocess
 import tempfile
 import unittest
+import wave
 from pathlib import Path
 from unittest import mock
 
@@ -309,6 +311,180 @@ class VideoAttachmentTest(unittest.TestCase):
             '/uploads/attachments/v1.mp4',
             '/uploads/attachments/p1.png',
         ])
+
+    def test_ffmpeg_timeout_clears_partial_frames_and_falls_back_to_seek(self):
+        fake_ff = Path('C:/tools/ffmpeg.exe')
+        fake_video = Path('C:/tmp/slow.mp4')
+
+        def fake_run(cmd, **_kwargs):
+            out_pattern = str(cmd[-1])
+            if 'frame_%04d.jpg' in out_pattern:
+                tmp_dir = Path(out_pattern).parent
+                (tmp_dir / 'frame_0001.jpg').write_bytes(_png_bytes((8, 8)))
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=60)
+            return mock.Mock(returncode=0)
+
+        with (
+            mock.patch.object(ap.subprocess, 'run', side_effect=fake_run),
+            mock.patch.object(
+                ap,
+                '_extract_frames_seek',
+                return_value=[
+                    {'time': 0.15, 'url': '/uploads/attachments/vf_a.jpg'},
+                    {'time': 15.0, 'url': '/uploads/attachments/vf_b.jpg'},
+                    {'time': 29.85, 'url': '/uploads/attachments/vf_c.jpg'},
+                ],
+            ) as seek_mock,
+        ):
+            frames = ap.extract_frames_ffmpeg(fake_ff, fake_video, 30.0)
+
+        seek_mock.assert_called_once()
+        self.assertEqual([f['time'] for f in frames], [0.15, 15.0, 29.85])
+
+    def test_incomplete_frontend_frames_replaced_when_ffmpeg_succeeds(self):
+        fake_ff = Path('C:/tools/ffmpeg.exe')
+        partial_json = json.dumps([
+            {'time': 0.2, 'data_url': self._frame_data_url()},
+            {'time': 1.5, 'data_url': self._frame_data_url()},
+        ])
+        full_ff_frames = [
+            {'time': float(i), 'url': ap.save_attachment_bytes('jpg', _png_bytes((8, 8)), prefix='vf_')}
+            for i in range(10)
+        ]
+        with (
+            mock.patch.object(ap, 'is_ffmpeg_usable', return_value=True),
+            mock.patch.object(ap, 'ffmpeg_path', return_value=fake_ff),
+            mock.patch.object(ap, 'extract_frames_ffmpeg', return_value=full_ff_frames),
+        ):
+            item = ap.build_video_attachment(
+                'long.mp4',
+                b'fake-mp4-bytes',
+                frames_json=partial_json,
+                duration=45.0,
+                width=1280,
+                height=720,
+            )
+        self.addCleanup(ap.delete_image, item['url'])
+        self.addCleanup(ap.delete_video_assets, item)
+        self.assertEqual(len(item['frames']), 10)
+
+    def test_single_frontend_frame_on_long_video_without_ffmpeg_rejected(self):
+        single_json = json.dumps([
+            {'time': 0.0, 'data_url': self._frame_data_url()},
+        ])
+        with mock.patch.object(ap, 'is_ffmpeg_usable', return_value=False):
+            with self.assertRaises(ap.AttachmentError):
+                ap.build_video_attachment(
+                    'broken_webm.webm',
+                    b'fake-webm-bytes',
+                    frames_json=single_json,
+                    duration=30.0,
+                )
+
+    def test_storyboard_grid_packs_many_frames_into_bounded_sheets(self):
+        from PIL import Image
+
+        frames = []
+        for i in range(90):
+            raw = _png_bytes((64, 36), ((i * 13) % 255, (i * 29) % 255, 180))
+            url = ap.save_attachment_bytes('png', raw, prefix='vf_')
+            frames.append({'time': round(i * 0.8, 2), 'url': url})
+
+        item = {
+            'kind': 'video',
+            'name': 'sample.mp4',
+            'duration': 72.0,
+            'width': 1280,
+            'height': 720,
+            'frames': frames,
+            'transcript': '',
+        }
+        self.addCleanup(ap.delete_video_assets, item)
+
+        text_block, parts = ap.build_video_vision_parts(item, max_image_parts=12)
+        self.assertEqual(len(parts), 10)  # 90 frames in 3x3 sheets => 10 sheets
+        self.assertIn('10 张 3×3 时序分镜拼图', text_block)
+        self.assertIn('#序号 时间点', text_block)
+
+        # Verify every part is a valid JPEG image
+        for part in parts:
+            self.assertEqual(part['type'], 'image_url')
+            b64 = part['image_url']['url'].split(',', 1)[1]
+            with Image.open(io.BytesIO(base64.b64decode(b64))) as img:
+                self.assertGreater(img.width, 300)
+                self.assertGreater(img.height, 200)
+
+        # Compact overload mode caps at 4 sheets (4x4 = up to 64 uniformly sampled frames)
+        compact_text, compact_parts = ap.build_video_vision_parts(
+            item, max_image_parts=4, compact=True
+        )
+        self.assertEqual(len(compact_parts), 4)
+        self.assertIn('4 张 4×4 时序分镜拼图', compact_text)
+        self.assertIn('64/90 帧', compact_text)
+
+    def test_chunked_stt_handles_multi_minute_wav(self):
+        buf = io.BytesIO()
+        with wave.open(buf, 'wb') as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(100)  # lightweight 100 Hz sample rate for 250s -> 25000 frames
+            wf.writeframes(b'\x00\x00' * 25000)
+
+        seen_chunks = []
+
+        def fake_stt(chunk_wav: bytes) -> str:
+            idx = len(seen_chunks) + 1
+            seen_chunks.append(len(chunk_wav))
+            return f'第{idx}段台词'
+
+        transcript = ap._transcribe_wav_bytes(buf.getvalue(), fake_stt)
+        self.assertEqual(len(seen_chunks), 3)
+        self.assertIn('[00:00~02:00] 第1段台词', transcript)
+        self.assertIn('[02:00~04:00] 第2段台词', transcript)
+        self.assertIn('[04:00~04:10] 第3段台词', transcript)
+
+    def test_real_ffmpeg_extracts_full_timeline_for_multi_minute_video(self):
+        ff = ap.ffmpeg_path() if ap.is_ffmpeg_usable() else None
+        if ff is None:
+            self.skipTest('FFmpeg not available in environment')
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            vid = Path(tmpdir) / 'test_190s.mp4'
+            # Generate a 190-second (3m10s) lightweight synthetic video at 1 fps.
+            cmd = [
+                str(ff),
+                '-y',
+                '-hide_banner',
+                '-loglevel',
+                'error',
+                '-f',
+                'lavfi',
+                '-i',
+                'color=c=blue:s=160x120:r=1:d=190',
+                '-c:v',
+                'mpeg4',
+                '-q:v',
+                '10',
+                str(vid),
+            ]
+            proc = subprocess.run(cmd, capture_output=True, timeout=30)
+            if proc.returncode != 0 or not vid.is_file():
+                self.skipTest('Unable to synthesize test video with local ffmpeg')
+
+            dur, w, h = ap.probe_video_ffmpeg(ff, vid)
+            self.assertGreaterEqual(dur, 185.0)
+            self.assertEqual((w, h), (160, 120))
+
+            frames = ap.extract_frames_ffmpeg(ff, vid, dur, max_frames=36)
+            for f in frames:
+                self.addCleanup(ap.delete_image, f['url'])
+
+            self.assertEqual(len(frames), 36)
+            self.assertLess(frames[0]['time'], 2.0)
+            self.assertGreater(frames[-1]['time'], 185.0)
+            # Confirm middle frame is near the midpoint of the 190s video
+            mid_t = frames[len(frames) // 2]['time']
+            self.assertTrue(75.0 <= mid_t <= 115.0, f'unexpected mid timestamp: {mid_t}')
 
 
 if __name__ == '__main__':

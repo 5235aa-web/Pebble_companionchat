@@ -18,6 +18,7 @@ import {
   cancelPuppetBuild,
   deletePuppetOutfit,
   deletePuppetPose,
+  extractSamePoseExpressions,
   getInochiStatus,
   getPuppet,
   importInxPuppet,
@@ -389,6 +390,24 @@ export const useInochi2dStore = defineStore('inochi2d', () => {
     puppet.value = res.puppet
   }
 
+  async function extractV1FromImages(opts: {
+    poseId?: string
+    baseName?: string
+    replaceExisting?: boolean
+    saveToAssets?: boolean
+    labels?: string[]
+    assetIds?: number[]
+    files?: File[]
+  }): Promise<void> {
+    const id = session.activeCompanionId
+    if (!id) return
+    const res = await extractSamePoseExpressions({ companionId: id, ...opts })
+    if (res.puppet) puppet.value = res.puppet
+    if (opts.saveToAssets && (opts.files?.length ?? 0) > 0) {
+      void session.loadCompanionAssets(id)
+    }
+  }
+
   async function removeOutfit(outfitId: string): Promise<void> {
     const id = session.activeCompanionId
     if (!id) return
@@ -540,6 +559,7 @@ export const useInochi2dStore = defineStore('inochi2d', () => {
     importInochiInx,
     previewRigPatch,
     commitRig,
+    extractV1FromImages,
     removeOutfit,
     cancelBuild,
     updateConfig,

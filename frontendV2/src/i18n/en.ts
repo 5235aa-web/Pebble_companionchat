@@ -877,12 +877,12 @@ export const en = {
   'live2d.modeAddOutfit': 'Add outfit',
   'live2d.modeRebuildPack': 'Rebuild pack',
   'live2d.addOutfitHint': 'Prerequisite: new outfit art must match the base portrait framing, pose, and head/shoulder alignment (e.g. same-seed/workflow variants). 1 image shares all existing faces and expressions.',
-  'live2d.rebuildPackHint': 'Prerequisite: all images must share the same framing and pose. Mark ★ one wide-eyed image as base to extract blink layers and map expression names.',
+  'live2d.rebuildPackHint': 'To add same-pose expressions incrementally (keeps outfits & existing presets), click "Extract Same-Pose Diff" (no ★ needed to compare against the current base). Only use "Build full puppet" with a ★ base when rebuilding body layers from scratch.',
   'live2d.outfitNamePlaceholder': 'Outfit name (e.g. Summer Dress)',
   'live2d.pickPackFiles': 'Upload images',
   'live2d.pickFromAssets': 'From card assets',
   'live2d.noCardImageAssets': 'No image assets on this card yet — upload local files below and optionally save to assets.',
-  'live2d.setBaseTooltip': 'Use as wide-eyed base image',
+  'live2d.setBaseTooltip': 'Optional: toggle ★ as base image',
   'live2d.savePackToAssets': 'Also save uploaded files into card media assets',
   'live2d.startAddOutfit': 'Build & attach outfit',
   'live2d.startPackBuild': 'Build full puppet ({count})',
@@ -903,6 +903,7 @@ export const en = {
   'live2d.rigSave': 'Save Rig',
   'live2d.rigDone': 'Done',
   'live2d.physShort': 'Spring',
+  'live2d.extractV1Btn': 'Extract Same-Pose Diff ({count})',
 } as const
 
 export type LabelKey = keyof typeof en

@@ -37,6 +37,7 @@ const editingPoseTriggers = ref(false)
 const poseMoodsText = ref('')
 const poseKeywordsText = ref('')
 const rigSaving = ref(false)
+const exprBusy = ref(false)
 
 // Pack / incremental outfit builder state
 type PackItem = {
@@ -50,7 +51,7 @@ type PackItem = {
 const packMode = ref<'outfit' | 'base'>('outfit')
 const outfitLabel = ref('')
 const packItems = ref<PackItem[]>([])
-const baseIndex = ref(0)
+const baseIndex = ref(-1)
 const saveToAssets = ref(true)
 const assetPickerOpen = ref(false)
 const ASSET_PAGE = 20
@@ -371,7 +372,13 @@ function stripExt(name: string): string {
   return idx > 0 ? name.slice(0, idx) : name
 }
 
+function adjustBaseOnRemove(index: number): void {
+  if (baseIndex.value === index) baseIndex.value = -1
+  else if (baseIndex.value > index) baseIndex.value -= 1
+}
+
 function autoPickBaseIndex(items: PackItem[]): void {
+  if (inochi.puppet || baseIndex.value >= 0) return
   const wideEye = items.findIndex((i) => /惊讶2|惊讶|surprise/i.test(i.label))
   if (wideEye >= 0) {
     baseIndex.value = wideEye
@@ -380,9 +387,7 @@ function autoPickBaseIndex(items: PackItem[]): void {
   const normal = items.findIndex((i) => /正常|normal|default/i.test(i.label))
   if (normal >= 0) {
     baseIndex.value = normal
-    return
   }
-  if (baseIndex.value >= items.length) baseIndex.value = 0
 }
 
 function onPackFilesPicked(e: Event): void {
@@ -409,7 +414,7 @@ function toggleAssetForPack(assetId: number, assetName: string): void {
   const existingIdx = packItems.value.findIndex((x) => x.assetId === assetId)
   if (existingIdx >= 0) {
     packItems.value = packItems.value.filter((_, i) => i !== existingIdx)
-    if (baseIndex.value >= packItems.value.length) baseIndex.value = Math.max(0, packItems.value.length - 1)
+    adjustBaseOnRemove(existingIdx)
     return
   }
   const item: PackItem = {
@@ -430,9 +435,7 @@ function toggleAssetForPack(assetId: number, assetName: string): void {
 
 function removePackItem(index: number): void {
   packItems.value = packItems.value.filter((_, i) => i !== index)
-  if (baseIndex.value >= packItems.value.length) {
-    baseIndex.value = Math.max(0, packItems.value.length - 1)
-  }
+  adjustBaseOnRemove(index)
 }
 
 async function openAssetChooser(): Promise<void> {
@@ -453,11 +456,9 @@ async function runPackBuild(): Promise<void> {
   const orderedAssets = packItems.value.filter((x) => x.assetId !== undefined)
   const orderedFiles = packItems.value.filter((x) => x.file !== undefined)
   const reordered = [...orderedAssets, ...orderedFiles]
-  const chosenKey = packItems.value[baseIndex.value]?.key
-  const mappedBaseIdx = Math.max(
-    0,
-    reordered.findIndex((x) => x.key === chosenKey),
-  )
+  const chosenKey = baseIndex.value >= 0 ? packItems.value[baseIndex.value]?.key : undefined
+  const foundIdx = chosenKey ? reordered.findIndex((x) => x.key === chosenKey) : -1
+  const mappedBaseIdx = foundIdx >= 0 ? foundIdx : 0
 
   const { poseId, poseLabel } = resolveTargetPose()
   try {
@@ -475,6 +476,7 @@ async function runPackBuild(): Promise<void> {
       steps: steps.value,
     })
     packItems.value = []
+    baseIndex.value = -1
     if (effectivePackMode.value === 'outfit') outfitLabel.value = ''
     assetPickerOpen.value = false
   } catch (err) {
@@ -488,6 +490,45 @@ async function onDeleteOutfit(oid: string): Promise<void> {
     await inochi.removeOutfit(oid)
   } catch (err) {
     buildErr.value = err instanceof Error ? err.message : String(err)
+  }
+}
+
+function collectStagedPack(): {
+  orderedAssets: PackItem[]
+  orderedFiles: PackItem[]
+  reordered: PackItem[]
+  baseName: string
+} {
+  const orderedAssets = packItems.value.filter((x) => x.assetId !== undefined)
+  const orderedFiles = packItems.value.filter((x) => x.file !== undefined)
+  const reordered = [...orderedAssets, ...orderedFiles]
+  const baseItem = baseIndex.value >= 0 ? packItems.value[baseIndex.value] : undefined
+  const baseName = baseItem ? (baseItem.label.trim() || stripExt(baseItem.sourceName)) : ''
+  return { orderedAssets, orderedFiles, reordered, baseName }
+}
+
+async function runV1Extract(): Promise<void> {
+  if (!packItems.value.length || exprBusy.value) return
+  buildErr.value = ''
+  exprBusy.value = true
+  const { orderedAssets, orderedFiles, reordered, baseName } = collectStagedPack()
+  try {
+    await inochi.extractV1FromImages({
+      poseId: inochi.posesIndex.activePoseId || 'default',
+      baseName,
+      replaceExisting: false,
+      saveToAssets: saveToAssets.value,
+      labels: reordered.map((x) => x.label.trim() || stripExt(x.sourceName)),
+      assetIds: orderedAssets.map((x) => x.assetId as number),
+      files: orderedFiles.map((x) => x.file as File),
+    })
+    packItems.value = []
+    baseIndex.value = -1
+    assetPickerOpen.value = false
+  } catch (err) {
+    buildErr.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    exprBusy.value = false
   }
 }
 </script>
@@ -953,7 +994,11 @@ async function onDeleteOutfit(oid: string): Promise<void> {
           </div>
 
           <p class="cp-hint">
-            {{ effectivePackMode === 'outfit' ? t('live2d.addOutfitHint') : t('live2d.rebuildPackHint') }}
+            {{
+              effectivePackMode === 'outfit'
+                ? t('live2d.addOutfitHint')
+                : t('live2d.rebuildPackHint')
+            }}
           </p>
 
           <input
@@ -1032,7 +1077,7 @@ async function onDeleteOutfit(oid: string): Promise<void> {
                 :class="{ on: baseIndex === idx }"
                 :data-tip="t('live2d.setBaseTooltip')"
                 data-tip-float
-                @click="baseIndex = idx"
+                @click="baseIndex = baseIndex === idx ? -1 : idx"
               >
                 {{ baseIndex === idx ? '★' : '☆' }}
               </button>
@@ -1050,6 +1095,17 @@ async function onDeleteOutfit(oid: string): Promise<void> {
             <input v-model="saveToAssets" class="puppet-check" type="checkbox" />
             <span>{{ t('live2d.savePackToAssets') }}</span>
           </label>
+
+          <button
+            v-if="packItems.length && effectivePackMode === 'base' && inochi.puppet"
+            class="sc-open puppet-pack-go"
+            style="width: 100%; margin-bottom: 6px"
+            type="button"
+            :disabled="exprBusy || inochi.job.status === 'running' || !session.activeCompanionId"
+            @click="runV1Extract"
+          >
+            <span>{{ t('live2d.extractV1Btn', { count: packItems.length }) }}</span>
+          </button>
 
           <button
             v-if="packItems.length"

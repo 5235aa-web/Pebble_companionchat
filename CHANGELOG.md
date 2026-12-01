@@ -4,6 +4,15 @@ All notable releases for Pebble Companion Chat are recorded here.
 Each `## x.y.z` section is used by `npm run release -- x.y.z` as both the
 GitHub Release description and the in-app update panel notes.
 
+## 1.0.6
+
+- **Video Frame Extraction & Storyboard Grid Packing**:
+  - Hardened FFmpeg duration probing (`ffprobe` / packet-scan fallback), fast concurrent keyframe seeking for longer videos, timeout cleanup without returning truncated partial frames, and browser `Infinity`-duration / incomplete-frame recovery.
+  - Packed multi-frame video attachments (`> 8` frames) into chronological `2×2` / `3×3` / `4×4` timestamped storyboard sheets (`#NN MM:SS`) capped at 12 images per video, plus chunked multi-minute STT transcription (up to 10 minutes) with segment timestamps.
+  - Separated image-count/payload overload errors from true unsupported-vision refusals across single and group chat, automatically retrying with compact storyboard grids instead of blacklisting vision models.
+- **Reference-Safe Attachment Cleanup on Clear/Delete**:
+  - Clearing branch/group messages or deleting messages, branches, companions, or rooms now automatically removes orphaned attachment, poster, and frame files from disk while preserving files still referenced elsewhere.
+
 ## 1.0.5
 - icon change.
 
