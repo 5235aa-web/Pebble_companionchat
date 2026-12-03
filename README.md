@@ -54,9 +54,7 @@
 
 ## 🎬 Demo Video
 
-<video src="docs/video1.mp4" controls width="100%"></video>
-
-> ▶ **[Watch Product Demo Video (`docs/video1.mp4`)](docs/video1.mp4)**
+https://github.com/user-attachments/assets/e769900a-3d63-4566-ba71-10a9fef491b6
 
 ---
 
