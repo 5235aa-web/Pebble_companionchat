@@ -52,6 +52,14 @@
 
 ---
 
+## 🎬 宣传演示视频
+
+<video src="docs/video1.mp4" controls width="100%"></video>
+
+> ▶ **[点击观看产品宣传演示视频（`docs/video1.mp4`）](docs/video1.mp4)**
+
+---
+
 ## ✨ 项目简介
 
 **Pebble Companion Chat（`P.C.C`）** 是一款围绕文字叙事、语音交互与视觉舞台打造的桌面端 / Web AI 伴侣工作区。后端采用 **FastAPI + SQLite + WebSockets**，前端基于 **Vue 3 + Pinia + Vite**（`frontendV2`），并支持通过 **Tauri 2**（搭配 PyInstaller 独立后端）打包为轻量级桌面应用。
