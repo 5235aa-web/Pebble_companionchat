@@ -502,5 +502,129 @@ class VoiceCallImprovementsTest(unittest.TestCase):
         self.assertFalse(any(m.get('type') == 'end' and m.get('id') == 7 for m in sent))
 
 
+class NativeStreamingSttTest(unittest.TestCase):
+    def test_openai_compat_live_url_and_s16le_conversion(self):
+        from backend import transcribe_cpp_server as tcs
+
+        eng = audiocpp_stt_engine.OpenAICompatSttEngine(
+            engine_id='vox',
+            label='Voxtral',
+            base_url='http://127.0.0.1:18251/v1',
+            model='voxtral-mini',
+            language='zh',
+        )
+        self.assertTrue(eng.supports_native_streaming)
+        live_url = eng.live_transcribe_url()
+        self.assertIn('/v1/audio/transcriptions/live?', live_url)
+        self.assertIn('model=voxtral-mini', live_url)
+        self.assertIn('language=zh', live_url)
+
+        import struct
+        raw = struct.pack('<4h', 0, 16384, -16384, 32767)
+        s1, rem = tcs.s16le_bytes_to_f32(raw[:3])
+        self.assertEqual(len(s1), 1)
+        self.assertEqual(len(rem), 1)
+        s2, rem2 = tcs.s16le_bytes_to_f32(raw[3:], rem)
+        self.assertEqual(len(s2), 3)
+        self.assertEqual(rem2, b'')
+        self.assertAlmostEqual(s2[0], 16384 / 32768.0, places=4)
+        self.assertAlmostEqual(s2[1], -16384 / 32768.0, places=4)
+
+    def test_call_session_native_live_streaming_and_fallback(self):
+        import asyncio
+        import socket
+
+        async def run_live_case(return_404: bool):
+            received_pcm = bytearray()
+
+            async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+                try:
+                    req_line = await reader.readline()
+                    while True:
+                        ln = await reader.readline()
+                        if ln in (b'\r\n', b'\n', b''):
+                            break
+                    if return_404:
+                        writer.write(b'HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+                        await writer.drain()
+                        return
+                    writer.write(
+                        b'HTTP/1.1 200 OK\r\n'
+                        b'Content-Type: text/event-stream\r\n'
+                        b'Transfer-Encoding: chunked\r\n'
+                        b'Connection: close\r\n\r\n'
+                    )
+                    await writer.drain()
+
+                    def send_chunk(payload: bytes):
+                        writer.write(f'{len(payload):x}\r\n'.encode('ascii') + payload + b'\r\n')
+
+                    sent_first = False
+                    while True:
+                        sz_line = await reader.readline()
+                        if not sz_line:
+                            break
+                        sz = int(sz_line.decode('ascii').strip().split(';', 1)[0], 16)
+                        if sz == 0:
+                            await reader.readline()
+                            break
+                        chunk = await reader.readexactly(sz)
+                        await reader.readexactly(2)
+                        received_pcm.extend(chunk)
+                        if not sent_first and len(received_pcm) >= 3200:
+                            sent_first = True
+                            send_chunk(b'data: {"type":"transcript.text.partial","text":"hello"}\n\n')
+                            await writer.drain()
+
+                    send_chunk(b'data: {"type":"transcript.text.done","text":"hello world"}\n\ndata: [DONE]\n\n')
+                    writer.write(b'0\r\n\r\n')
+                    await writer.drain()
+                finally:
+                    writer.close()
+
+            srv = await asyncio.start_server(handle_client, '127.0.0.1', 0)
+            port = srv.sockets[0].getsockname()[1]
+
+            class FakeWs:
+                def __init__(self):
+                    self.sent = []
+
+                async def send_json(self, payload):
+                    self.sent.append(payload)
+
+            class FakeLiveEngine:
+                supports_native_streaming = True
+                api_key = ''
+
+                def live_transcribe_url(self):
+                    return f'http://127.0.0.1:{port}/v1/audio/transcriptions/live?model=test'
+
+                def transcribe_bytes(self, wav, sr):
+                    return 'fallback text'
+
+            ws = FakeWs()
+            sess = ws_call.CallSession(ws, FakeLiveEngine())
+            try:
+                await sess.open()
+                await sess.feed(b'\x01\x00' * 2000)
+                await asyncio.sleep(0.05)
+                final = await sess.finish()
+                return final, ws.sent, bytes(received_pcm)
+            finally:
+                await sess.close()
+                srv.close()
+                await srv.wait_closed()
+
+        final_ok, sent_ok, pcm_ok = asyncio.run(run_live_case(False))
+        self.assertEqual(final_ok, 'hello world')
+        self.assertEqual(len(pcm_ok), 4000)
+        self.assertIn({'type': 'partial', 'text': 'hello'}, sent_ok)
+        self.assertIn({'type': 'final', 'text': 'hello world'}, sent_ok)
+
+        final_fb, sent_fb, _ = asyncio.run(run_live_case(True))
+        self.assertEqual(final_fb, 'fallback text')
+        self.assertIn({'type': 'final', 'text': 'fallback text'}, sent_fb)
+
+
 if __name__ == '__main__':
     unittest.main()

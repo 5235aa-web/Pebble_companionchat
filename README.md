@@ -39,14 +39,14 @@
 
 ## 📋 Changelog
 
-**Current Version: `v1.0.6`** — View full release notes in [CHANGELOG.md](CHANGELOG.md).
+**Current Version: `v1.0.7`** — View full release notes in [CHANGELOG.md](CHANGELOG.md).
 
-`v1.0.6` upgrades **Video Attachment Frame Extraction & Storyboard Vision** (hardened FFmpeg duration probing, fast concurrent keyframe seeking, timeout/incomplete-frame recovery, timestamped `2×2`/`3×3`/`4×4` storyboard grid packing, 10-minute chunked STT, and automatic compact-grid retry on image/payload limits without blacklisting vision models) and adds **Reference-Safe Attachment Cleanup** (automatically removing orphaned attachment, poster, and frame files when clearing or deleting messages, branches, companions, or group rooms).
+`v1.0.7` adds **Native Streaming ASR & OpenAI-Compatible Local Transcription** (real-time full-duplex streaming for voice calls across streaming-native ASR models and OpenAI-compatible servers with automatic offline fallback, plus a lightweight Vulkan-accelerated local STT service for `transcribe.cpp` GGUF models with lazy loading and idle VRAM release).
 
 <details>
-<summary>Previous release summary (<code>v1.0.5</code>)</summary>
+<summary>Previous release summary (<code>v1.0.6</code>)</summary>
 
-`v1.0.5` refreshes the **Application Icon & Brand Logo** (replacing the Tauri desktop icon and README banner with a minimalist `#ece5d8`-on-`#0a0908` calligraphic `PCC` design).
+`v1.0.6` upgrades **Video Attachment Frame Extraction & Storyboard Vision** (hardened FFmpeg duration probing, fast concurrent keyframe seeking, timeout/incomplete-frame recovery, timestamped `2×2`/`3×3`/`4×4` storyboard grid packing, 10-minute chunked STT, and automatic compact-grid retry on image/payload limits without blacklisting vision models) and adds **Reference-Safe Attachment Cleanup** (automatically removing orphaned attachment, poster, and frame files when clearing or deleting messages, branches, companions, or group rooms).
 
 </details>
 

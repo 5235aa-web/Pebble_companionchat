@@ -116,6 +116,10 @@ class Confucius4STT:
     ENGINE_ID = 'confucius4_r2t2'
     ENGINE_LABEL = 'Confucius4-R2T2'
     ENGINE_DESC = 'Confucius4-R2T2 Q8 · 中英为主 · 30 语言 · Vulkan'
+    supports_native_streaming = True
+
+    def live_transcribe_url(self) -> str:
+        return f'{self._base_url()}/v1/audio/transcriptions/live?model={self.MODEL_ID}'
 
     _instance = None
 

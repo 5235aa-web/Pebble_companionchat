@@ -113,6 +113,7 @@ class Qwen3AsrSTT:
     ENGINE_ID = 'qwen3_asr'
     ENGINE_LABEL = 'Qwen3-ASR'
     ENGINE_DESC = 'Qwen3-ASR 1.7B Q8 · 30 语言 + 22 方言 · Vulkan'
+    supports_native_streaming = False
 
     _instance = None
 

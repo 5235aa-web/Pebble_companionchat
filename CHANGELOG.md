@@ -4,6 +4,12 @@ All notable releases for Pebble Companion Chat are recorded here.
 Each `## x.y.z` section is used by `npm run release -- x.y.z` as both the
 GitHub Release description and the in-app update panel notes.
 
+## 1.0.7
+
+- **Native Streaming ASR & OpenAI-Compatible Local Transcription**:
+  - Enabled true full-duplex native streaming transcription for voice calls across natively streaming local ASR engines and compatible OpenAI-format endpoints, with automatic fallback to periodic transcription when an external endpoint only supports offline uploads.
+  - Added a lightweight local OpenAI-compatible and live-streaming STT bridge for `transcribe.cpp` GGUF models (such as Voxtral Mini 4B Realtime) with Vulkan GPU acceleration, lazy loading, and automatic idle VRAM release without increasing the packaged app footprint.
+
 ## 1.0.6
 
 - **Video Frame Extraction & Storyboard Grid Packing**:

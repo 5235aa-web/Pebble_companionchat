@@ -17,10 +17,12 @@ import logging
 import os
 import socket
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, Optional
+from urllib.parse import quote, urlencode, urlsplit
 
 import httpx
 
@@ -45,6 +47,14 @@ MIN_FREE_MEMORY_MB = 128
 RELEASE_TIMEOUT = 15.0
 
 _LOCAL_HOSTS = ("localhost", "127.0.0.1", "0.0.0.0", "::1", "[::1]")
+NATIVE_LIVE_FAMILIES = frozenset({
+    "voxtral_realtime",
+    "confucius4_r2t2",
+    "nemotron_asr",
+    "kroko_asr",
+})
+TRANSCRIBE_CPP_DEFAULT_PORT = 18251
+TRANSCRIBE_CPP_LOG = ENGINE_STATE_DIR / "transcribe_cpp_runtime.log"
 
 
 class AudioCppSttRequestError(RuntimeError):
@@ -105,6 +115,19 @@ class AudioCppSttEngine:
     @property
     def base_url(self) -> str:
         return self._base_url()
+
+    @property
+    def supports_native_streaming(self) -> bool:
+        return self.family in NATIVE_LIVE_FAMILIES
+
+    def live_transcribe_url(self) -> str:
+        params = {"model": self.MODEL_ID}
+        if self.language:
+            spec = get_spec(self.family) or {}
+            req_names = {o.get("name") for o in (spec.get("requestOptions") or [])}
+            if "language" in req_names:
+                params["language"] = self.language
+        return f"{self._base_url()}/v1/audio/transcriptions/live?{urlencode(params)}"
 
     def _healthy(self) -> bool:
         try:
@@ -377,7 +400,14 @@ class AudioCppSttEngine:
 
 
 class OpenAICompatSttEngine:
-    """STT client for any local/remote OpenAI-compatible /audio/transcriptions API."""
+    """STT client for any local/remote OpenAI-compatible /audio/transcriptions API.
+
+    When ``base_url`` targets the managed local ``transcribe.cpp`` port
+    (``127.0.0.1:18251`` / ``localhost:18251``), ``ensure_ready()`` automatically
+    starts ``backend.transcribe_cpp_server`` if it is not yet listening.
+    """
+
+    supports_native_streaming = True
 
     def __init__(
         self,
@@ -388,6 +418,7 @@ class OpenAICompatSttEngine:
         api_key: str = "",
         model: str = "whisper-1",
         language: str = "",
+        model_path: str = "",
     ) -> None:
         self.ENGINE_ID = engine_id
         self.ENGINE_LABEL = label
@@ -395,6 +426,9 @@ class OpenAICompatSttEngine:
         self.base_url = base_url.strip().rstrip("/")
         self.api_key = api_key.strip()
         self.language = language.strip()
+        self.raw_model_path = model_path.strip()
+        self._lock = threading.RLock()
+        self._proc: Optional[subprocess.Popen] = None
         if not self.base_url:
             raise ValueError("STT 服务地址 (baseUrl) 不能为空")
 
@@ -405,18 +439,150 @@ class OpenAICompatSttEngine:
             return self.base_url
         return f"{self.base_url}/audio/transcriptions"
 
-    def ensure_ready(self) -> None:
+    def live_transcribe_url(self) -> str:
+        base = self._endpoint()
+        live_base = base if base.endswith("/live") else f"{base}/live"
+        params = {
+            "model": self.MODEL_ID,
+            "sample_rate": "16000",
+            "channels": "1",
+            "sample_format": "s16le",
+        }
+        if self.language:
+            params["language"] = self.language
+        return f"{live_base}?{urlencode(params)}"
+
+    def _managed_local_target(self) -> Optional[tuple[str, int]]:
+        try:
+            parsed = urlsplit(self.base_url)
+        except Exception:
+            return None
+        host = (parsed.hostname or "").lower()
+        port = parsed.port
+        if host in ("127.0.0.1", "localhost") and port == TRANSCRIBE_CPP_DEFAULT_PORT:
+            return "127.0.0.1", port
         return None
 
+    def _health_url(self) -> Optional[str]:
+        target = self._managed_local_target()
+        if target is None:
+            return None
+        return f"http://{target[0]}:{target[1]}/health"
+
+    def _healthy(self) -> bool:
+        url = self._health_url()
+        if not url:
+            return False
+        try:
+            r = httpx.get(url, timeout=1.5, trust_env=False)
+            return r.status_code == 200
+        except Exception:
+            return False
+
+    def ensure_ready(self) -> None:
+        target = self._managed_local_target()
+        if target is None:
+            return None
+        host, port = target
+        with self._lock:
+            if self._proc is not None and self._proc.poll() is None and self._healthy():
+                return None
+            if self._healthy():
+                return None
+            from . import transcribe_cpp_server as tcs
+
+            if not tcs.is_runtime_available():
+                raise RuntimeError(
+                    f"未检测到 transcribe.cpp 运行时（{tcs.transcribe_cpp_dir()}），请先安装或手动启动服务"
+                )
+            model = resolve_user_path(self.raw_model_path) if self.raw_model_path else tcs.default_model_path()
+            if model is None or not model.is_file():
+                raise FileNotFoundError(f"STT 模型文件不存在: {model or self.raw_model_path}")
+
+            cmd = [
+                sys.executable,
+                "-m",
+                "backend.transcribe_cpp_server",
+                "--host",
+                host,
+                "--port",
+                str(port),
+                "--model",
+                str(model),
+                "--model-id",
+                self.MODEL_ID,
+            ]
+            if self.language:
+                cmd.extend(["--language", self.language])
+
+            TRANSCRIBE_CPP_LOG.parent.mkdir(parents=True, exist_ok=True)
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+            logf = open(TRANSCRIBE_CPP_LOG, "ab")
+            try:
+                self._proc = subprocess.Popen(
+                    cmd,
+                    stdout=logf,
+                    stderr=subprocess.STDOUT,
+                    stdin=subprocess.DEVNULL,
+                    cwd=str(Path(__file__).resolve().parent.parent),
+                    creationflags=flags,
+                )
+            finally:
+                logf.close()
+            audio_cpp_job.adopt(self._proc)
+
+            t0 = time.time()
+            while time.time() - t0 < 30.0:
+                if self._proc.poll() is not None:
+                    code = self._proc.returncode
+                    self._proc = None
+                    raise RuntimeError(
+                        f"transcribe_cpp_server 启动失败（exit={code}），见日志: {TRANSCRIBE_CPP_LOG}"
+                    )
+                if self._healthy():
+                    return None
+                time.sleep(0.25)
+            self.stop()
+            raise RuntimeError(f"transcribe_cpp_server 30s 内未就绪，见日志: {TRANSCRIBE_CPP_LOG}")
+
     def stop(self) -> str:
+        target = self._managed_local_target()
+        with self._lock:
+            proc = self._proc
+            if proc is not None:
+                try:
+                    if proc.poll() is None:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait(timeout=5)
+                    if proc.poll() is not None:
+                        self._proc = None
+                        return "stopped"
+                    return "failed"
+                except Exception:
+                    return "failed"
+        if target is not None and self._healthy():
+            try:
+                r = httpx.post(
+                    f"http://{target[0]}:{target[1]}/v1/models/unload",
+                    timeout=RELEASE_TIMEOUT,
+                    trust_env=False,
+                )
+                return "stopped" if r.status_code == 200 else "failed"
+            except Exception:
+                return "failed"
         return "idle"
 
     def close(self) -> None:
-        return None
+        self.stop()
 
     def transcribe_bytes(self, audio_bytes: bytes, sample_rate: int = 16000) -> str:
         if not audio_bytes:
             return ""
+        self.ensure_ready()
         url = self._endpoint()
         trust_env = not any(h in url.lower() for h in _LOCAL_HOSTS)
         headers = {}

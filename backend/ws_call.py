@@ -1,29 +1,29 @@
 """Realtime call bridge: browser PCM in, transcripts out.
 
-audio.cpp's `/v1/audio/transcriptions/live` buffers 30 seconds before its first
-delta and the window is not configurable - the server's own help text advertises
-only `model=<id>`, so the `audio_chunk_duration_sec` we used to append was
-ignored. A keyword that ends a turn therefore arrived half a minute late, which
-made the whole keyword mechanism unusable.
+Two execution paths share the same WebSocket protocol (``start`` / ``stop`` /
+``close`` in, ``ready`` / ``partial`` / ``final`` / ``error`` out):
 
-This module no longer uses that endpoint. It keeps the utterance's PCM and
-re-transcribes the accumulated audio through the ordinary offline endpoint every
-CHUNK_SECONDS. Measured on this machine (Qwen3-ASR 1.7B Q8, Vulkan): 5 s of audio
-in 293 ms, 7.7 s in 400 ms - RTF ~0.05, linear in length. Two seconds costs about
-120 ms, so the transcript keeps up with the speaker and the keyword lands within
-~2.2 s of being said.
-
-The frontend protocol is unchanged: `start` / `stop` / `close` in, `ready` /
-`partial` / `final` / `error` out.
+1. **Native streaming** (``Voxtral-Mini-4B-Realtime``, ``Confucius4-R2T2``,
+   ``Nemotron-ASR``, ``Kroko-ASR``, and ``openai_stt`` servers supporting
+   ``/audio/transcriptions/live``): opens a full-duplex HTTP/1.1 chunked PCM
+   stream to ``POST .../audio/transcriptions/live`` and forwards SSE
+   ``transcript.text.partial`` / ``transcript.text.delta`` updates to the
+   caller as they arrive.
+2. **Accumulated polling fallback** (``Qwen3-ASR`` whose ``/live`` buffers 30s,
+   external HTTP STT endpoints returning 404/405/501 on ``/live``, or offline
+   engines): keeps the utterance's PCM and re-transcribes it every
+   ``CHUNK_SECONDS``.
 """
 import array
 import asyncio
 import io
 import json
 import logging
+import ssl
 import time
 import wave
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 
@@ -94,7 +94,7 @@ def _to_wav(pcm: bytes) -> bytes:
 
 
 class CallSession:
-    """One utterance: accumulate PCM, re-transcribe it on a timer."""
+    """One utterance: streams PCM natively when supported, else polls every 2s."""
 
     def __init__(self, ws: WebSocket, engine: Any) -> None:
         self.ws = ws
@@ -108,6 +108,16 @@ class CallSession:
         self._loop_task: Optional[asyncio.Task] = None
         self._stopped = False
         self._busy = False
+        # Native live streaming state
+        self._live_active = False
+        self._live_confirmed = False
+        self._live_fallback = False
+        self._live_done = asyncio.Event()
+        self._pcm_queue: asyncio.Queue[Optional[bytes]] = asyncio.Queue()
+        self._live_writer: Optional[asyncio.StreamWriter] = None
+        self._live_writer_task: Optional[asyncio.Task] = None
+        self._live_reader_task: Optional[asyncio.Task] = None
+        self._delta_buf = ""
         # Clock origin for the partial trace: tells us how long after the
         # utterance opened text started arriving.
         self.t0 = time.time()
@@ -120,12 +130,249 @@ class CallSession:
             except Exception:  # noqa: BLE001 - socket already gone
                 pass
 
+    # ---------- native live streaming ----------
+    def _resolve_live_url(self) -> Optional[str]:
+        if not getattr(self.engine, "supports_native_streaming", False):
+            return None
+        fn = getattr(self.engine, "live_transcribe_url", None)
+        if callable(fn):
+            url = (fn() or "").strip()
+            return url or None
+        return None
+
+    async def _start_live_stream(self, url: str) -> bool:
+        parsed = urlsplit(url)
+        host = parsed.hostname
+        if not host:
+            return False
+        use_ssl = parsed.scheme == "https"
+        port = parsed.port or (443 if use_ssl else 80)
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+
+        ssl_ctx = ssl.create_default_context() if use_ssl else None
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(host, port, ssl=ssl_ctx),
+                timeout=5.0,
+            )
+        except Exception as exc:
+            logger.warning("call: native live connect failed (%s), falling back to polling", exc)
+            return False
+
+        host_hdr = f"{host}:{port}" if parsed.port else host
+        lines = [
+            f"POST {path} HTTP/1.1",
+            f"Host: {host_hdr}",
+            "Content-Type: application/octet-stream",
+            "Transfer-Encoding: chunked",
+            "Accept: text/event-stream",
+            "Connection: close",
+        ]
+        api_key = getattr(self.engine, "api_key", "")
+        if api_key:
+            lines.append(f"Authorization: Bearer {api_key}")
+        header_bytes = ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8")
+
+        try:
+            writer.write(header_bytes)
+            await writer.drain()
+        except Exception as exc:
+            logger.warning("call: native live header send failed (%s)", exc)
+            writer.close()
+            return False
+
+        self._live_writer = writer
+        self._live_active = True
+        self._live_writer_task = asyncio.create_task(self._live_writer_loop(writer))
+        self._live_reader_task = asyncio.create_task(self._live_reader_loop(reader))
+        logger.info("[call] native live stream opened -> %s", url)
+        return True
+
+    async def _live_writer_loop(self, writer: asyncio.StreamWriter) -> None:
+        try:
+            while True:
+                item = await self._pcm_queue.get()
+                if item is None:
+                    writer.write(b"0\r\n\r\n")
+                    await writer.drain()
+                    return
+                buf = bytearray(item)
+                while not self._pcm_queue.empty():
+                    nxt = self._pcm_queue.get_nowait()
+                    if nxt is None:
+                        if buf:
+                            writer.write(f"{len(buf):x}\r\n".encode("ascii") + bytes(buf) + b"\r\n")
+                        writer.write(b"0\r\n\r\n")
+                        await writer.drain()
+                        return
+                    buf.extend(nxt)
+                if buf:
+                    writer.write(f"{len(buf):x}\r\n".encode("ascii") + bytes(buf) + b"\r\n")
+                    await writer.drain()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("call: live writer ended: %s", exc)
+
+    async def _iter_http_body(self, reader: asyncio.StreamReader, chunked: bool):
+        if not chunked:
+            while True:
+                data = await reader.read(4096)
+                if not data:
+                    break
+                yield data
+            return
+        while True:
+            size_line = await reader.readline()
+            if not size_line:
+                break
+            text = size_line.decode("ascii", "replace").strip()
+            if not text:
+                continue
+            try:
+                size = int(text.split(";", 1)[0], 16)
+            except ValueError:
+                break
+            if size == 0:
+                await reader.readline()
+                break
+            data = await reader.readexactly(size)
+            await reader.readexactly(2)  # trailing CRLF
+            yield data
+
+    async def _handle_sse_event(self, payload_str: str) -> bool:
+        """Process one SSE ``data:`` payload. Returns True if stream finished."""
+        if payload_str == "[DONE]":
+            return True
+        try:
+            ev = json.loads(payload_str)
+        except json.JSONDecodeError:
+            return False
+        etype = ev.get("type")
+        if etype == "transcript.text.partial":
+            text = (ev.get("text") or "").strip()
+            if text != self.accum:
+                self.accum = text
+                if text:
+                    await self._send({"type": "partial", "text": text})
+                    logger.info("[call] live partial +%.2fs len=%d %r", time.time() - self.t0, len(text), text[-24:])
+        elif etype == "transcript.text.delta":
+            delta = ev.get("delta") or ""
+            if delta:
+                self._delta_buf += delta
+                text = self._delta_buf.strip()
+                if text and text != self.accum:
+                    self.accum = text
+                    await self._send({"type": "partial", "text": text})
+                    logger.info("[call] live delta +%.2fs len=%d %r", time.time() - self.t0, len(text), text[-24:])
+        elif etype == "transcript.text.done":
+            text = (ev.get("text") or "").strip()
+            if text:
+                self.accum = text
+            return True
+        elif etype == "error":
+            err = ev.get("error")
+            msg = err.get("message") if isinstance(err, dict) else str(err or "live transcription error")
+            self.failed = msg
+            logger.warning("call: live stream error event: %s", msg)
+            return True
+        return False
+
+    async def _live_reader_loop(self, reader: asyncio.StreamReader) -> None:
+        try:
+            status_line = await reader.readline()
+            if not status_line:
+                self._switch_to_polling("empty HTTP response")
+                return
+            status_parts = status_line.decode("iso-8859-1", "replace").strip().split(" ", 2)
+            status_code = int(status_parts[1]) if len(status_parts) >= 2 and status_parts[1].isdigit() else 0
+            headers: Dict[str, str] = {}
+            while True:
+                line = await reader.readline()
+                if line in (b"\r\n", b"\n", b""):
+                    break
+                k, _, v = line.decode("iso-8859-1", "replace").partition(":")
+                headers[k.strip().lower()] = v.strip()
+
+            if status_code != 200:
+                self._switch_to_polling(f"HTTP {status_code}")
+                return
+
+            self._live_confirmed = True
+            self.pcm.clear()
+            chunked = "chunked" in headers.get("transfer-encoding", "").lower()
+            sse_buf = ""
+            async for raw_chunk in self._iter_http_body(reader, chunked):
+                sse_buf += raw_chunk.decode("utf-8", "replace").replace("\r\n", "\n")
+                while "\n\n" in sse_buf:
+                    block, sse_buf = sse_buf.split("\n\n", 1)
+                    data_lines = [
+                        ln[5:].strip()
+                        for ln in block.splitlines()
+                        if ln.startswith("data:")
+                    ]
+                    if not data_lines:
+                        continue
+                    done = await self._handle_sse_event("\n".join(data_lines))
+                    if done:
+                        self._live_done.set()
+                        return
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if not self._live_confirmed and not self._stopped:
+                self._switch_to_polling(str(exc))
+            else:
+                logger.warning("call: live reader failed: %s", exc)
+        finally:
+            self._live_done.set()
+
+    def _switch_to_polling(self, reason: str) -> None:
+        if self._live_fallback:
+            return
+        logger.info("call: switching from /live to polling fallback (%s)", reason)
+        self._live_fallback = True
+        self._live_active = False
+        self._live_done.set()
+        if not self._stopped and self._loop_task is None:
+            self._loop_task = asyncio.create_task(self._transcribe_loop())
+
+    async def _close_live_transport(self) -> None:
+        for task in (self._live_writer_task, self._live_reader_task):
+            if task is not None and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                    pass
+        self._live_writer_task = None
+        self._live_reader_task = None
+        writer = self._live_writer
+        self._live_writer = None
+        if writer is not None:
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:  # noqa: BLE001
+                pass
+
     # ---------- lifecycle ----------
     async def open(self) -> None:
+        live_url = self._resolve_live_url()
+        if live_url and await self._start_live_stream(live_url):
+            return
         self._loop_task = asyncio.create_task(self._transcribe_loop())
 
     async def feed(self, pcm: bytes) -> None:
-        """Queue one PCM frame. Nothing is transcribed here."""
+        """Queue one PCM frame."""
+        if not pcm:
+            return
+        if self._live_active and not self._live_fallback:
+            self._pcm_queue.put_nowait(pcm)
+            if self._live_confirmed:
+                return
         max_total = int(MAX_UTTERANCE_SECONDS * BYTES_PER_SECOND)
         if self.committed_bytes + len(self.pcm) >= max_total:
             return
@@ -195,7 +442,7 @@ class CallSession:
                 logger.warning("call: transcribe pass failed: %s", exc)
 
     async def finish(self) -> str:
-        """Stop the timer, transcribe the tail once, emit the final transcript."""
+        """Stop the stream/timer, flush the tail once, emit the final transcript."""
         self._stopped = True
         task = self._loop_task
         self._loop_task = None
@@ -205,10 +452,22 @@ class CallSession:
                 await task
             except (asyncio.CancelledError, Exception):  # noqa: BLE001
                 pass
-        try:
-            await asyncio.wait_for(self._transcribe_once(), timeout=SESSION_TIMEOUT_S)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("call: final transcribe failed: %s", exc)
+
+        if self._live_active or self._live_writer is not None:
+            self._pcm_queue.put_nowait(None)
+            if not self._live_fallback:
+                try:
+                    await asyncio.wait_for(self._live_done.wait(), timeout=SESSION_TIMEOUT_S)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("call: live final wait failed: %s", exc)
+            await self._close_live_transport()
+
+        if (not self._live_confirmed or self._live_fallback) and (self.pcm or self.committed_parts):
+            try:
+                await asyncio.wait_for(self._transcribe_once(), timeout=SESSION_TIMEOUT_S)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("call: final transcribe failed: %s", exc)
+
         text = self.accum
         if text:
             await self._send({"type": "final", "text": text})
@@ -224,6 +483,9 @@ class CallSession:
                 await task
             except (asyncio.CancelledError, Exception):  # noqa: BLE001
                 pass
+        if self._live_active or self._live_writer is not None:
+            self._pcm_queue.put_nowait(None)
+            await self._close_live_transport()
 
 
 async def _prepare_engine() -> Any:

@@ -177,6 +177,7 @@ class STTRegistry:
                 api_key=spec.get("apiKey", ""),
                 model=spec.get("model", "whisper-1"),
                 language=spec.get("language", ""),
+                model_path=spec.get("modelPath", ""),
             )
         return AudioCppSttEngine(
             engine_id=eid,
